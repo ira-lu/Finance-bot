@@ -297,6 +297,8 @@ def _load_pending():
         log.exception('could not read %s — starting with an empty queue', PENDING_FILE)
         return
     if isinstance(data, list) and data:
+        for e in data:
+            e['values'] = _as_rows(e.get('values') or [])
         with _pending_lock:
             _pending[:] = data
         log.warning('restored %d queued row(s) from %s', len(data), PENDING_FILE)
@@ -337,35 +339,44 @@ def pending_count():
         return len(_pending)
 
 
-def _append(sheet_id, values):
+def _as_rows(values):
+    """Normalise a single row or a list of rows to a list of rows."""
+    if values and not isinstance(values[0], (list, tuple)):
+        return [list(values)]
+    return [list(v) for v in values]
+
+
+def _append(sheet_id, rows):
     try:
-        sheet_by_id(sheet_id).append_row(values, value_input_option='USER_ENTERED')
+        sheet_by_id(sheet_id).append_rows(rows, value_input_option='USER_ENTERED')
     except gspread.exceptions.APIError as err:
         # 400 means the range was rejected, so nothing was written — usually a
         # title that changed under us. Re-read the tabs and try once more.
         if getattr(err.response, 'status_code', None) != 400:
             raise
         log.warning('sheet id %s rejected the range — refreshing tab titles', sheet_id)
-        sheet_by_id(sheet_id, refresh=True).append_row(
-            values, value_input_option='USER_ENTERED')
+        sheet_by_id(sheet_id, refresh=True).append_rows(
+            rows, value_input_option='USER_ENTERED')
 
 
 def append_or_queue(sheet_id, values, label=''):
-    """Append a row; on failure park it for the retry worker. Never raises."""
+    """Append one row or a list of rows; on failure park them for the retry
+    worker. Never raises."""
     if sheet_id is None:
-        log.error('no sheet id for %r — row not written: %r', label, values)
+        log.error('no sheet id for %r — row(s) not written: %r', label, values)
         return False
+    rows = _as_rows(values)
     if _has_pending(sheet_id):
         # Rows already waiting for this tab have to land first, or the page ends
         # up out of order.
-        _enqueue(sheet_id, values, label, delay=0)
+        _enqueue(sheet_id, rows, label, delay=0)
         return False
     try:
-        _append(sheet_id, values)
+        _append(sheet_id, rows)
         return True
     except Exception:
         log.exception('append to %s (id %s) failed — queued for retry', label, sheet_id)
-        _enqueue(sheet_id, values, label, delay=RETRY_BASE_DELAY)
+        _enqueue(sheet_id, rows, label, delay=RETRY_BASE_DELAY)
         return False
 
 
@@ -466,16 +477,16 @@ def commit_split_expense(chat_id, s):
     comment = row.get('comment', '')
     all_ids = s['split_with'] | {chat_id}
     share = round(row['amount'] / len(all_ids), 2)
-    names = []
-    for uid in all_ids:
-        target = registered_users[uid]
-        append_or_queue(SHEET1_ID, [
-            row['date'], row['category'], share,
-            target['name'], _is_guest_tag(target['role']), comment,
-        ], 'Sheet1')
-        append_or_queue(_user_sheet_id(target),
+    targets = [registered_users[uid] for uid in all_ids]
+    append_or_queue(SHEET1_ID,
+                    [[row['date'], row['category'], share,
+                      u['name'], _is_guest_tag(u['role']), comment]
+                     for u in targets],
+                    'Sheet1')
+    for u in targets:
+        append_or_queue(_user_sheet_id(u),
                         [row['date'], row['category'], share, comment],
-                        target['name'])
-        names.append(target['name'])
+                        u['name'])
+    names = [u['name'] for u in targets]
     _reset_state(chat_id)
     return share, names, row['amount']

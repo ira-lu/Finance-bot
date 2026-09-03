@@ -1,13 +1,14 @@
 import telebot
 import gspread
-from oauth2client.service_account import ServiceAccountCredentials
 from datetime import datetime
 import threading
 from flask import Flask
+import json
 import logging
 import math
 import os
 import requests
+import sys
 import time
 
 import state
@@ -21,15 +22,17 @@ logging.basicConfig(level=logging.INFO,
 log = logging.getLogger(__name__)
 
 # ── Google Sheets connection ──────────────────────────────────────────────────
-TABLE_NAME = 'LuOv_finance'
+# Env vars override the defaults; the defaults match the current deployment so
+# nothing has to change on the server side.
+TABLE_NAME = os.environ.get('SPREADSHEET_NAME', 'LuOv_finance')
+CREDENTIALS_FILE = os.environ.get('GOOGLE_CREDENTIALS_FILE',
+                                  'luov-finance-project-b33b78877788.json')
 
-scope = ['https://spreadsheets.google.com/feeds',
-         'https://www.googleapis.com/auth/drive']
-
-credentials = ServiceAccountCredentials.from_json_keyfile_name(
-    'luov-finance-project-b33b78877788.json', scope)
-
-gs = gspread.authorize(credentials)
+_creds_json = os.environ.get('GOOGLE_CREDENTIALS_JSON')
+if _creds_json:
+    gs = gspread.service_account_from_dict(json.loads(_creds_json))
+else:
+    gs = gspread.service_account(filename=CREDENTIALS_FILE)
 work_sheet = gs.open(TABLE_NAME)
 sheets.init(work_sheet)
 
@@ -48,6 +51,8 @@ load_categories()
 
 # ── Bot ───────────────────────────────────────────────────────────────────────
 bot_token = os.getenv('BOT_TOKEN')
+if not bot_token:
+    sys.exit('BOT_TOKEN environment variable is not set')
 bot = telebot.TeleBot(bot_token)
 
 

@@ -10,7 +10,7 @@ PHASE_SELECTING_SPLIT = 'selecting_split'
 
 # ── Shared mutable state ──────────────────────────────────────────────────────
 user_states = {}       # {chat_id: {phase, category, amount, comment, split_with, pending_row}}
-registered_users = {}  # {chat_id: {name, role, sheet, language}}
+registered_users = {}  # {chat_id: {name, role, sheet_id, language}}
 
 # ── Owner IDs ─────────────────────────────────────────────────────────────────
 _raw = os.environ.get('OWNER_IDS', '')

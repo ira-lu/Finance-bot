@@ -4,6 +4,7 @@ from oauth2client.service_account import ServiceAccountCredentials
 from datetime import datetime
 import threading
 from flask import Flask
+import logging
 import os
 import requests
 import time
@@ -12,6 +13,9 @@ import state
 import sheets
 from state import registered_users
 from strings import t, ADD_EXPENSE_LABELS, MY_EXPENSES_LABELS, LANG_TOGGLE_LABELS
+
+logging.basicConfig(level=logging.INFO,
+                    format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 
 # ── Google Sheets connection ──────────────────────────────────────────────────
 TABLE_NAME = 'LuOv_finance'
@@ -320,10 +324,10 @@ def handle_add_expense_button(message):
 def handle_my_expenses(message):
     chat_id = message.chat.id
     user = registered_users.get(chat_id)
-    if not user or not user.get('sheet'):
+    ws = sheets.get_user_sheet(chat_id)
+    if not user or ws is None:
         bot.send_message(chat_id, t('please_register', chat_id))
         return
-    ws = user['sheet']
     try:
         all_data = ws.get_all_values()   # single API call
     except Exception as e:
@@ -395,6 +399,7 @@ def home():
 
 if __name__ == '__main__':
     sheets.load_registered_users()
+    sheets.start_retry_worker()
 
     threading.Thread(target=run_bot, daemon=True).start()
     threading.Thread(target=self_ping, daemon=True).start()

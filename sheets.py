@@ -1,16 +1,88 @@
+import json
+import logging
+import os
+import tempfile
+import threading
+import time
+
 import gspread
 import state
 from state import user_states, registered_users, OWNER_IDS, PHASE_UNREGISTERED, PHASE_IDLE
 
+log = logging.getLogger(__name__)
+
 # Initialised by finance_bot_py.py after the gspread connection is established
 _work_sheet = None
 _sheet1 = None
+SHEET1_ID = None
+
+USERS_HEADER = ['telegram_id', 'name', 'role', 'language', 'sheet_id']
+
+# ── Worksheet lookup ──────────────────────────────────────────────────────────
+# Worksheets are addressed by sheet id, never by a title cached at startup:
+# gspread builds its A1 range from Worksheet.title, so a tab renamed in the UI
+# used to send one person's expenses to whichever tab picked up the old name.
+# Titles are re-read every _WS_CACHE_TTL seconds and whenever a range is rejected.
+_WS_CACHE_TTL = 60
+_ws_cache = {}          # {sheet_id: Worksheet}
+_ws_cache_at = 0.0
+_ws_lock = threading.RLock()
+
+# ── Deferred writes ───────────────────────────────────────────────────────────
+# A row that cannot be written right now is parked on disk and replayed by a
+# background worker, so a failed append never leaves a personal page short of a
+# row that already made it into Sheet1.
+PENDING_FILE = os.environ.get('PENDING_WRITES_FILE', 'pending_writes.json')
+RETRY_TICK = 30                  # seconds between queue sweeps
+RETRY_BASE_DELAY = 60            # first retry after a minute, doubling from there
+RETRY_MAX_DELAY = 30 * 60
+
+_pending = []           # [{sheet_id, values, label, attempts, next_attempt, queued_at}]
+_pending_lock = threading.RLock()
 
 
 def init(ws):
-    global _work_sheet, _sheet1
+    global _work_sheet, _sheet1, SHEET1_ID
     _work_sheet = ws
     _sheet1 = ws.sheet1
+    SHEET1_ID = _sheet1.id
+    _refresh_ws_cache()
+
+
+def _refresh_ws_cache():
+    global _ws_cache_at
+    fresh = {w.id: w for w in _work_sheet.worksheets()}
+    with _ws_lock:
+        _ws_cache.clear()
+        _ws_cache.update(fresh)
+        _ws_cache_at = time.time()
+
+
+def sheet_by_id(sheet_id, refresh=False):
+    """Worksheet for a sheet id, carrying its current title."""
+    with _ws_lock:
+        stale = (refresh or sheet_id not in _ws_cache
+                 or time.time() - _ws_cache_at > _WS_CACHE_TTL)
+    if stale:
+        _refresh_ws_cache()
+    with _ws_lock:
+        ws = _ws_cache.get(sheet_id)
+    if ws is None:
+        raise gspread.exceptions.WorksheetNotFound(f'no worksheet with id {sheet_id}')
+    return ws
+
+
+def sheet_by_title(title):
+    with _ws_lock:
+        for ws in _ws_cache.values():
+            if ws.title == title:
+                return ws
+    _refresh_ws_cache()
+    with _ws_lock:
+        for ws in _ws_cache.values():
+            if ws.title == title:
+                return ws
+    return None
 
 
 # ── State helpers ─────────────────────────────────────────────────────────────
@@ -35,6 +107,19 @@ def get_user(chat_id):
     return registered_users.get(chat_id)
 
 
+def get_user_sheet(chat_id):
+    """Worksheet of a user's personal page, resolved by sheet id."""
+    user = registered_users.get(chat_id)
+    if not user or not user.get('sheet_id'):
+        return None
+    try:
+        return sheet_by_id(user['sheet_id'])
+    except gspread.exceptions.WorksheetNotFound:
+        log.warning('personal page of %s (sheet id %s) no longer exists',
+                    user.get('name'), user.get('sheet_id'))
+        return None
+
+
 def _reset_state(chat_id):
     s = user_states[chat_id]
     s['phase'] = PHASE_IDLE
@@ -51,29 +136,43 @@ def _is_guest_tag(role):
 
 
 def get_or_create_user_sheet(name):
+    ws = sheet_by_title(name)
+    if ws is not None:
+        return ws
+    ws = _work_sheet.add_worksheet(title=name, rows=1010, cols=6)
+    ws.update('A1:F2', [
+        ['date', 'category', 'amount (RM)', 'comment', 'Total RM', 'Total RUB'],
+        ['',     '',         '',            '',         '=SUM(C3:C1000)',
+         '=E2*GOOGLEFINANCE("CURRENCY:MYRRUB")'],
+    ], value_input_option='USER_ENTERED')
+    with _ws_lock:
+        _ws_cache[ws.id] = ws
+    return ws
+
+
+def _get_or_create_users_sheet():
     try:
-        return _work_sheet.worksheet(name)
+        return _work_sheet.worksheet('Users')
     except gspread.exceptions.WorksheetNotFound:
-        ws = _work_sheet.add_worksheet(title=name, rows=1010, cols=6)
-        ws.update('A1:F2', [
-            ['date', 'category', 'amount (RM)', 'comment', 'Total RM', 'Total RUB'],
-            ['',     '',         '',            '',         '=SUM(C3:C1000)',
-             '=E2*GOOGLEFINANCE("CURRENCY:MYRRUB")'],
-        ], value_input_option='USER_ENTERED')
+        ws = _work_sheet.add_worksheet(title='Users', rows=200, cols=5)
+        ws.update('A1:E1', [USERS_HEADER])
+        with _ws_lock:
+            _ws_cache[ws.id] = ws
         return ws
 
 
 def load_registered_users():
     """Read Users sheet and populate registered_users cache."""
     registered_users.clear()
-    try:
-        users_sheet = _work_sheet.worksheet('Users')
-    except gspread.exceptions.WorksheetNotFound:
-        users_sheet = _work_sheet.add_worksheet(title='Users', rows=200, cols=4)
-        users_sheet.update('A1:D1', [['telegram_id', 'name', 'role', 'language']])
-        return
+    _refresh_ws_cache()
+    users_sheet = _get_or_create_users_sheet()
 
     rows = users_sheet.get_all_values()
+    if not rows:
+        users_sheet.update('A1:E1', [USERS_HEADER])
+        return
+    if len(rows[0]) < 5 or rows[0][4].strip() != 'sheet_id':
+        users_sheet.update('A1:E1', [USERS_HEADER])
     if len(rows) <= 1:
         return
 
@@ -92,26 +191,46 @@ def load_registered_users():
         lang = row[3].strip() if len(row) > 3 else ''
         if lang not in ('en', 'ru'):
             lang = 'en'
-        ws = get_or_create_user_sheet(name) if name else None
-        registered_users[uid] = {'name': name, 'role': role, 'sheet': ws, 'language': lang}
+
+        # The sheet id binds a user to a tab; the name is only a fallback for
+        # rows written before the column existed.
+        raw_id = row[4].strip() if len(row) > 4 else ''
+        ws = None
+        if raw_id:
+            try:
+                ws = sheet_by_id(int(raw_id))
+            except (ValueError, gspread.exceptions.WorksheetNotFound):
+                log.warning('%s: sheet_id %r does not resolve — falling back to '
+                            'the tab named %r', name or uid, raw_id, name)
+        if ws is None and name:
+            ws = get_or_create_user_sheet(name)
+            users_sheet.update_cell(i, 5, str(ws.id))
+        if ws is not None and ws.title != name:
+            log.info('%s writes to tab %r (renamed since registration)', name, ws.title)
+
+        registered_users[uid] = {
+            'name': name,
+            'role': role,
+            'sheet_id': ws.id if ws is not None else None,
+            'language': lang,
+        }
 
 
 def register_new_user(chat_id, name, lang='en'):
     """Append user to Users sheet and update in-memory cache."""
     role = 'owner' if chat_id in OWNER_IDS else 'guest'
-    try:
-        users_sheet = _work_sheet.worksheet('Users')
-    except gspread.exceptions.WorksheetNotFound:
-        users_sheet = _work_sheet.add_worksheet(title='Users', rows=200, cols=4)
-        users_sheet.update('A1:D1', [['telegram_id', 'name', 'role', 'language']])
-    users_sheet.append_row([str(chat_id), name, role, lang])
+    users_sheet = _get_or_create_users_sheet()
     ws = get_or_create_user_sheet(name)
-    registered_users[chat_id] = {'name': name, 'role': role, 'sheet': ws, 'language': lang}
+    users_sheet.append_row([str(chat_id), name, role, lang, str(ws.id)])
+    registered_users[chat_id] = {'name': name, 'role': role,
+                                 'sheet_id': ws.id, 'language': lang}
 
 
 def unique_sheet_name(base_name):
     """Return base_name, or base_name2, base_name3, … if tab already exists."""
-    existing = {ws.title for ws in _work_sheet.worksheets()}
+    _refresh_ws_cache()
+    with _ws_lock:
+        existing = {ws.title for ws in _ws_cache.values()}
     if base_name not in existing:
         return base_name
     i = 2
@@ -120,19 +239,160 @@ def unique_sheet_name(base_name):
     return f'{base_name}{i}'
 
 
+# ── Deferred-write queue ──────────────────────────────────────────────────────
+def _load_pending():
+    try:
+        with open(PENDING_FILE, encoding='utf-8') as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        log.exception('could not read %s — starting with an empty queue', PENDING_FILE)
+        return
+    if isinstance(data, list) and data:
+        with _pending_lock:
+            _pending[:] = data
+        log.warning('restored %d queued row(s) from %s', len(data), PENDING_FILE)
+
+
+def _save_pending():
+    """Caller holds _pending_lock."""
+    path = os.path.abspath(PENDING_FILE)
+    try:
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.pending-')
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(_pending, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        log.exception('could not persist the queue to %s', path)
+
+
+def _enqueue(sheet_id, values, label, delay):
+    with _pending_lock:
+        _pending.append({
+            'sheet_id': sheet_id,
+            'values': values,
+            'label': label,
+            'attempts': 0,
+            'next_attempt': time.time() + delay,
+            'queued_at': time.time(),
+        })
+        _save_pending()
+
+
+def _has_pending(sheet_id):
+    with _pending_lock:
+        return any(e['sheet_id'] == sheet_id for e in _pending)
+
+
+def pending_count():
+    with _pending_lock:
+        return len(_pending)
+
+
+def _append(sheet_id, values):
+    try:
+        sheet_by_id(sheet_id).append_row(values, value_input_option='USER_ENTERED')
+    except gspread.exceptions.APIError as err:
+        # 400 means the range was rejected, so nothing was written — usually a
+        # title that changed under us. Re-read the tabs and try once more.
+        if getattr(err.response, 'status_code', None) != 400:
+            raise
+        log.warning('sheet id %s rejected the range — refreshing tab titles', sheet_id)
+        sheet_by_id(sheet_id, refresh=True).append_row(
+            values, value_input_option='USER_ENTERED')
+
+
+def append_or_queue(sheet_id, values, label=''):
+    """Append a row; on failure park it for the retry worker. Never raises."""
+    if sheet_id is None:
+        log.error('no sheet id for %r — row not written: %r', label, values)
+        return False
+    if _has_pending(sheet_id):
+        # Rows already waiting for this tab have to land first, or the page ends
+        # up out of order.
+        _enqueue(sheet_id, values, label, delay=0)
+        return False
+    try:
+        _append(sheet_id, values)
+        return True
+    except Exception:
+        log.exception('append to %s (id %s) failed — queued for retry', label, sheet_id)
+        _enqueue(sheet_id, values, label, delay=RETRY_BASE_DELAY)
+        return False
+
+
+def flush_pending():
+    with _pending_lock:
+        entries = list(_pending)
+    if not entries:
+        return
+    now = time.time()
+    blocked = set()
+    done = []
+    changed = False
+    for e in entries:
+        sheet_id = e['sheet_id']
+        if sheet_id in blocked:
+            continue
+        if e['next_attempt'] > now:
+            blocked.add(sheet_id)
+            continue
+        try:
+            _append(sheet_id, e['values'])
+            done.append(e)
+            changed = True
+            log.info('replayed a queued row into %s', e.get('label') or sheet_id)
+        except Exception:
+            e['attempts'] += 1
+            delay = min(RETRY_BASE_DELAY * 2 ** e['attempts'], RETRY_MAX_DELAY)
+            e['next_attempt'] = now + delay
+            blocked.add(sheet_id)
+            changed = True
+            log.warning('retry #%d for %s (id %s) failed — next attempt in %ds',
+                        e['attempts'], e.get('label') or '?', sheet_id, delay)
+    if changed:
+        with _pending_lock:
+            if done:
+                finished = {id(e) for e in done}
+                _pending[:] = [e for e in _pending if id(e) not in finished]
+            _save_pending()
+
+
+def _retry_worker():
+    while True:
+        time.sleep(RETRY_TICK)
+        try:
+            flush_pending()
+        except Exception:
+            log.exception('queue sweep failed')
+
+
+def start_retry_worker():
+    _load_pending()
+    threading.Thread(target=_retry_worker, daemon=True).start()
+
+
 # ── Expense commit helpers ────────────────────────────────────────────────────
+def _user_sheet_id(user):
+    sheet_id = user.get('sheet_id')
+    if sheet_id is None and user.get('name'):
+        user['sheet_id'] = sheet_id = get_or_create_user_sheet(user['name']).id
+    return sheet_id
+
+
 def commit_expense(chat_id, s):
     row = s['pending_row']
     user = registered_users[chat_id]
     comment = row.get('comment', '')
-    _sheet1.append_row([
+    append_or_queue(SHEET1_ID, [
         row['date'], row['category'], row['amount'],
         user['name'], _is_guest_tag(user['role']), comment,
-    ], value_input_option='USER_ENTERED')
+    ], 'Sheet1')
     # Per-user sheet: col D = comment, cols E & F have SUM/GOOGLEFINANCE formulas in row 2
-    user['sheet'].append_row(
-        [row['date'], row['category'], row['amount'], comment],
-        value_input_option='USER_ENTERED')
+    append_or_queue(_user_sheet_id(user),
+                    [row['date'], row['category'], row['amount'], comment],
+                    user['name'])
     _reset_state(chat_id)
 
 
@@ -144,13 +404,13 @@ def commit_split_expense(chat_id, s):
     names = []
     for uid in all_ids:
         target = registered_users[uid]
-        _sheet1.append_row([
+        append_or_queue(SHEET1_ID, [
             row['date'], row['category'], share,
             target['name'], _is_guest_tag(target['role']), comment,
-        ], value_input_option='USER_ENTERED')
-        target['sheet'].append_row(
-            [row['date'], row['category'], share, comment],
-            value_input_option='USER_ENTERED')
+        ], 'Sheet1')
+        append_or_queue(_user_sheet_id(target),
+                        [row['date'], row['category'], share, comment],
+                        target['name'])
         names.append(target['name'])
     _reset_state(chat_id)
     return share, names

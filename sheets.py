@@ -145,7 +145,7 @@ def get_or_create_user_sheet(name):
     ws = _work_sheet.add_worksheet(title=name, rows=1010, cols=6)
     ws.update('A1:F2', [
         ['date', 'category', 'amount (RM)', 'comment', 'Total RM', 'Total RUB'],
-        ['',     '',         '',            '',         '=SUM(C3:C1000)',
+        ['',     '',         '',            '',         '=SUM(C3:C)',
          '=E2*GOOGLEFINANCE("CURRENCY:MYRRUB")'],
     ], value_input_option='USER_ENTERED')
     with _ws_lock:
@@ -421,6 +421,17 @@ def start_retry_worker():
 
 
 # ── Expense commit helpers ────────────────────────────────────────────────────
+_commit_lock = threading.Lock()
+
+
+def _take_pending_row(s):
+    """Atomically consume the pending row, so a double-tap commits only once."""
+    with _commit_lock:
+        row = s['pending_row']
+        s['pending_row'] = {}
+    return row or None
+
+
 def _user_sheet_id(user):
     sheet_id = user.get('sheet_id')
     if sheet_id is None and user.get('name'):
@@ -429,7 +440,10 @@ def _user_sheet_id(user):
 
 
 def commit_expense(chat_id, s):
-    row = s['pending_row']
+    """Write the pending row; False if it was already committed or expired."""
+    row = _take_pending_row(s)
+    if row is None:
+        return False
     user = registered_users[chat_id]
     comment = row.get('comment', '')
     append_or_queue(SHEET1_ID, [
@@ -441,10 +455,14 @@ def commit_expense(chat_id, s):
                     [row['date'], row['category'], row['amount'], comment],
                     user['name'])
     _reset_state(chat_id)
+    return True
 
 
 def commit_split_expense(chat_id, s):
-    row = s['pending_row']
+    """Write one share per participant; None if the row was already committed."""
+    row = _take_pending_row(s)
+    if row is None:
+        return None
     comment = row.get('comment', '')
     all_ids = s['split_with'] | {chat_id}
     share = round(row['amount'] / len(all_ids), 2)
@@ -460,4 +478,4 @@ def commit_split_expense(chat_id, s):
                         target['name'])
         names.append(target['name'])
     _reset_state(chat_id)
-    return share, names
+    return share, names, row['amount']

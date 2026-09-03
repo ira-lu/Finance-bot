@@ -5,6 +5,7 @@ from datetime import datetime
 import threading
 from flask import Flask
 import logging
+import math
 import os
 import requests
 import time
@@ -17,6 +18,7 @@ from strings import (t, checkbox_label, ADD_EXPENSE_LABELS, MY_EXPENSES_LABELS,
 
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s %(levelname)s %(name)s: %(message)s')
+log = logging.getLogger(__name__)
 
 # ── Google Sheets connection ──────────────────────────────────────────────────
 TABLE_NAME = 'LuOv_finance'
@@ -33,8 +35,16 @@ sheets.init(work_sheet)
 
 # ── Categories ────────────────────────────────────────────────────────────────
 categories_sheet = work_sheet.worksheet('Categories')
-title_categories = categories_sheet.col_values(1)[1:]  # skip heading row
-title_categories = [c for c in title_categories if c]
+title_categories = []
+
+
+def load_categories():
+    global title_categories
+    values = categories_sheet.col_values(1)[1:]  # skip heading row
+    title_categories = [c for c in values if c]
+
+
+load_categories()
 
 # ── Bot ───────────────────────────────────────────────────────────────────────
 bot_token = os.getenv('BOT_TOKEN')
@@ -44,8 +54,10 @@ bot = telebot.TeleBot(bot_token)
 # ── Keyboard builders ─────────────────────────────────────────────────────────
 def create_category_keyboard():
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
-    buttons = [telebot.types.InlineKeyboardButton(text=c, callback_data=c)
-               for c in title_categories]
+    # Index-based callback data: a category name can exceed Telegram's 64-byte
+    # callback_data limit or collide with control callbacks like 'finish'.
+    buttons = [telebot.types.InlineKeyboardButton(text=c, callback_data=f'cat_{i}')
+               for i, c in enumerate(title_categories)]
     kb.add(*buttons)
     return kb
 
@@ -94,6 +106,20 @@ def show_main_menu(chat_id, text=None):
                      reply_markup=create_main_menu_keyboard(chat_id))
 
 
+def strip_keyboard(call):
+    """Remove the inline keyboard from a consumed message so stale taps do nothing."""
+    try:
+        bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id,
+                                      reply_markup=None)
+    except Exception:
+        pass
+
+
+def expire_callback(call):
+    bot.answer_callback_query(call.id, t('button_expired', call.message.chat.id))
+    strip_keyboard(call)
+
+
 # ── Commands ──────────────────────────────────────────────────────────────────
 @bot.message_handler(commands=['start'])
 def start(message):
@@ -117,12 +143,15 @@ def reloadusers(message):
         return
     sheets.load_registered_users()
     sheets.load_settings()
-    bot.send_message(chat_id, t('users_reloaded', chat_id).format(count=len(registered_users)),
+    load_categories()
+    bot.send_message(chat_id,
+                     t('users_reloaded', chat_id).format(count=len(registered_users),
+                                                         cats=len(title_categories)),
                      reply_markup=create_main_menu_keyboard(chat_id))
 
 
 # ── Category callback ─────────────────────────────────────────────────────────
-@bot.callback_query_handler(func=lambda call: call.data in title_categories)
+@bot.callback_query_handler(func=lambda call: call.data.startswith('cat_'))
 def handle_category_callback(call):
     chat_id = call.message.chat.id
     s = sheets.ensure_state(chat_id)
@@ -131,10 +160,16 @@ def handle_category_callback(call):
         bot.answer_callback_query(call.id)
         bot.send_message(chat_id, t('please_register', chat_id))
         return
-    s['category'] = call.data
+    try:
+        category = title_categories[int(call.data[4:])]
+    except (ValueError, IndexError):
+        expire_callback(call)
+        return
+    s['category'] = category
     s['phase'] = state.PHASE_CAT_SELECTED
     bot.answer_callback_query(call.id)
-    bot.send_message(chat_id, t('enter_amount', chat_id).format(cat=call.data))
+    strip_keyboard(call)
+    bot.send_message(chat_id, t('enter_amount', chat_id).format(cat=category))
 
 
 # ── Split-flow callbacks ──────────────────────────────────────────────────────
@@ -142,8 +177,11 @@ def handle_category_callback(call):
 def split_no(call):
     chat_id = call.message.chat.id
     s = sheets.ensure_state(chat_id)
+    if not sheets.commit_expense(chat_id, s):
+        expire_callback(call)
+        return
     bot.answer_callback_query(call.id)
-    sheets.commit_expense(chat_id, s)
+    strip_keyboard(call)
     bot.send_message(chat_id, t('add_another_prompt', chat_id),
                      reply_markup=create_question_keyboard(chat_id))
 
@@ -152,9 +190,13 @@ def split_no(call):
 def split_yes(call):
     chat_id = call.message.chat.id
     s = sheets.ensure_state(chat_id)
+    if not s['pending_row']:
+        expire_callback(call)
+        return
     s['phase'] = state.PHASE_SELECTING_SPLIT
     s['split_with'] = set()
     bot.answer_callback_query(call.id)
+    strip_keyboard(call)
     if len(registered_users) <= 1:
         bot.send_message(chat_id, t('no_other_users', chat_id))
         sheets.commit_expense(chat_id, s)
@@ -169,6 +211,9 @@ def split_yes(call):
 def handle_toggle(call):
     chat_id = call.message.chat.id
     s = sheets.ensure_state(chat_id)
+    if s['phase'] != state.PHASE_SELECTING_SPLIT or not s['pending_row']:
+        expire_callback(call)
+        return
     try:
         target_uid = int(call.data.split('_', 1)[1])
     except (ValueError, IndexError):
@@ -192,14 +237,22 @@ def handle_toggle(call):
 def split_confirm(call):
     chat_id = call.message.chat.id
     s = sheets.ensure_state(chat_id)
-    bot.answer_callback_query(call.id)
     if not s['split_with']:
-        sheets.commit_expense(chat_id, s)
+        if not sheets.commit_expense(chat_id, s):
+            expire_callback(call)
+            return
+        bot.answer_callback_query(call.id)
+        strip_keyboard(call)
         bot.send_message(chat_id, t('add_another_prompt', chat_id),
                          reply_markup=create_question_keyboard(chat_id))
         return
-    total_amount = s['pending_row']['amount']
-    share, names = sheets.commit_split_expense(chat_id, s)
+    result = sheets.commit_split_expense(chat_id, s)
+    if result is None:
+        expire_callback(call)
+        return
+    share, names, total_amount = result
+    bot.answer_callback_query(call.id)
+    strip_keyboard(call)
     names_str = ', '.join(names)
     msg = t('split_result', chat_id).format(total=total_amount, names=names_str, share=share)
     bot.send_message(chat_id, f'{msg}\n{t("add_another_prompt", chat_id)}',
@@ -210,9 +263,13 @@ def split_confirm(call):
 def split_cancel(call):
     chat_id = call.message.chat.id
     s = sheets.ensure_state(chat_id)
+    if not s['pending_row']:
+        expire_callback(call)
+        return
     s['phase'] = state.PHASE_AWAITING_SPLIT
     s['split_with'] = set()
     bot.answer_callback_query(call.id)
+    strip_keyboard(call)
     row = s['pending_row']
     kb = telebot.types.InlineKeyboardMarkup()
     kb.add(
@@ -231,6 +288,7 @@ def add_another(call):
     s = sheets.ensure_state(chat_id)
     s['phase'] = state.PHASE_IDLE
     bot.answer_callback_query(call.id)
+    strip_keyboard(call)
     # Go straight to category keyboard — user explicitly wants another expense
     bot.send_message(chat_id, t('choose_category', chat_id), reply_markup=create_category_keyboard())
 
@@ -241,6 +299,7 @@ def finish(call):
     s = sheets.ensure_state(chat_id)
     s['phase'] = state.PHASE_IDLE
     bot.answer_callback_query(call.id)
+    strip_keyboard(call)
     show_main_menu(chat_id, t('data_saved', chat_id))
 
 
@@ -270,6 +329,8 @@ def dispatch_message(message):
         handle_name_input(message, s)
     elif phase == state.PHASE_CAT_SELECTED:
         handle_amount_input(message, s)
+    elif sheets.get_user(chat_id):
+        show_main_menu(chat_id, t('use_menu_hint', chat_id))
     else:
         bot.send_message(chat_id, t('please_register', chat_id))
 
@@ -289,18 +350,15 @@ def handle_name_input(message, s):
 
 def handle_amount_input(message, s):
     chat_id = message.chat.id
-    if message.text == '/start':
-        start(message)
-        return
     parts = message.text.strip().split(None, 1)
-    amount_str = parts[0]
+    amount_str = parts[0].replace(',', '.')
     comment = parts[1].strip() if len(parts) > 1 else ''
     try:
         amount = float(amount_str)
     except ValueError:
         bot.send_message(chat_id, t('invalid_amount', chat_id))
         return
-    if amount <= 0:
+    if not math.isfinite(amount) or amount <= 0:
         bot.send_message(chat_id, t('invalid_amount', chat_id))
         return
 
@@ -347,8 +405,9 @@ def handle_my_expenses(message):
         return
     try:
         all_data = ws.get_all_values()   # single API call
-    except Exception as e:
-        bot.send_message(chat_id, f'Error reading data: {e}')
+    except Exception:
+        log.exception('could not read expenses of %s', chat_id)
+        bot.send_message(chat_id, t('read_error', chat_id))
         return
     # Row index 1 (0-based) = row 2 in sheet = formula row
     formula_row = all_data[1] if len(all_data) > 1 else []

@@ -39,10 +39,16 @@ STRINGS = {
     'add_another_no':      {'en': 'No',  'ru': 'Нет'},
     # Admin
     'not_authorized':      {'en': 'Not authorized.',    'ru': 'Нет доступа.'},
-    'users_reloaded':      {'en': 'Users reloaded. {count} registered.',
-                            'ru': 'Пользователи перезагружены. Зарегистрировано: {count}.'},
+    'users_reloaded':      {'en': 'Reloaded: {count} users, {cats} categories.',
+                            'ru': 'Перезагружено: пользователей — {count}, категорий — {cats}.'},
     'please_register':     {'en': 'Please use /start to register.',
                             'ru': 'Используйте /start для регистрации.'},
+    'use_menu_hint':       {'en': 'Use the menu below — tap "Add expenses" to log an expense.',
+                            'ru': 'Используйте меню ниже — нажмите «Добавить расход», чтобы записать трату.'},
+    'button_expired':      {'en': 'This button has expired.',
+                            'ru': 'Эта кнопка устарела.'},
+    'read_error':          {'en': 'Could not read your expenses — please try again later.',
+                            'ru': 'Не удалось прочитать расходы — попробуйте позже.'},
     # Main menu buttons
     'btn_add_expense':     {'en': 'Add expenses',    'ru': 'Добавить расход'},
     'btn_my_expenses':     {'en': 'My expenses',     'ru': 'Мои расходы'},

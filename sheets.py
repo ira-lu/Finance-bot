@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -97,6 +98,7 @@ def _blank_state():
         'comment': '',
         'split_with': set(),
         'pending_row': {},
+        'last_commit': None,
     }
 
 
@@ -131,6 +133,12 @@ def _reset_state(chat_id):
     s['comment'] = ''
     s['split_with'] = set()
     s['pending_row'] = {}
+
+
+def reset_flow(chat_id):
+    """Public flow reset — clears any half-entered expense."""
+    ensure_state(chat_id)
+    _reset_state(chat_id)
 
 
 # ── Sheet helpers ─────────────────────────────────────────────────────────────
@@ -346,38 +354,52 @@ def _as_rows(values):
     return [list(v) for v in values]
 
 
+_RANGE_RE = re.compile(r'![A-Z]+(\d+)(?::[A-Z]+(\d+))?$')
+
+
+def _appended_rows_range(resp):
+    """(first_row, last_row) of an append response, or None if unparseable."""
+    try:
+        m = _RANGE_RE.search(resp['updates']['updatedRange'])
+        start = int(m.group(1))
+        return start, int(m.group(2) or start)
+    except Exception:
+        return None
+
+
 def _append(sheet_id, rows):
     try:
-        sheet_by_id(sheet_id).append_rows(rows, value_input_option='USER_ENTERED')
+        resp = sheet_by_id(sheet_id).append_rows(rows, value_input_option='USER_ENTERED')
     except gspread.exceptions.APIError as err:
         # 400 means the range was rejected, so nothing was written — usually a
         # title that changed under us. Re-read the tabs and try once more.
         if getattr(err.response, 'status_code', None) != 400:
             raise
         log.warning('sheet id %s rejected the range — refreshing tab titles', sheet_id)
-        sheet_by_id(sheet_id, refresh=True).append_rows(
+        resp = sheet_by_id(sheet_id, refresh=True).append_rows(
             rows, value_input_option='USER_ENTERED')
+    return _appended_rows_range(resp)
 
 
 def append_or_queue(sheet_id, values, label=''):
     """Append one row or a list of rows; on failure park them for the retry
-    worker. Never raises."""
+    worker. Never raises. Returns (ok, appended row range or None)."""
     if sheet_id is None:
         log.error('no sheet id for %r — row(s) not written: %r', label, values)
-        return False
+        return False, None
     rows = _as_rows(values)
     if _has_pending(sheet_id):
         # Rows already waiting for this tab have to land first, or the page ends
         # up out of order.
         _enqueue(sheet_id, rows, label, delay=0)
-        return False
+        return False, None
     try:
-        _append(sheet_id, rows)
-        return True
+        rng = _append(sheet_id, rows)
+        return True, rng
     except Exception:
         log.exception('append to %s (id %s) failed — queued for retry', label, sheet_id)
         _enqueue(sheet_id, rows, label, delay=RETRY_BASE_DELAY)
-        return False
+        return False, None
 
 
 def flush_pending():
@@ -457,15 +479,18 @@ def commit_expense(chat_id, s):
         return False
     user = registered_users[chat_id]
     comment = row.get('comment', '')
-    append_or_queue(SHEET1_ID, [
-        row['date'], row['category'], row['amount'],
-        user['name'], _is_guest_tag(user['role']), comment,
-    ], 'Sheet1')
+    undo = []
+    sheet1_row = [row['date'], row['category'], row['amount'],
+                  user['name'], _is_guest_tag(user['role']), comment]
+    _, rng = append_or_queue(SHEET1_ID, sheet1_row, 'Sheet1')
+    undo.append({'sheet_id': SHEET1_ID, 'rows': [sheet1_row], 'range': rng})
     # Per-user sheet: col D = comment, cols E & F have SUM/GOOGLEFINANCE formulas in row 2
-    append_or_queue(_user_sheet_id(user),
-                    [row['date'], row['category'], row['amount'], comment],
-                    user['name'])
+    user_row = [row['date'], row['category'], row['amount'], comment]
+    user_sheet = _user_sheet_id(user)
+    _, rng = append_or_queue(user_sheet, user_row, user['name'])
+    undo.append({'sheet_id': user_sheet, 'rows': [user_row], 'range': rng})
     _reset_state(chat_id)
+    s['last_commit'] = undo
     return True
 
 
@@ -478,15 +503,84 @@ def commit_split_expense(chat_id, s):
     all_ids = s['split_with'] | {chat_id}
     share = round(row['amount'] / len(all_ids), 2)
     targets = [registered_users[uid] for uid in all_ids]
-    append_or_queue(SHEET1_ID,
-                    [[row['date'], row['category'], share,
-                      u['name'], _is_guest_tag(u['role']), comment]
-                     for u in targets],
-                    'Sheet1')
+    undo = []
+    sheet1_rows = [[row['date'], row['category'], share,
+                    u['name'], _is_guest_tag(u['role']), comment]
+                   for u in targets]
+    _, rng = append_or_queue(SHEET1_ID, sheet1_rows, 'Sheet1')
+    undo.append({'sheet_id': SHEET1_ID, 'rows': sheet1_rows, 'range': rng})
     for u in targets:
-        append_or_queue(_user_sheet_id(u),
-                        [row['date'], row['category'], share, comment],
-                        u['name'])
+        user_row = [row['date'], row['category'], share, comment]
+        user_sheet = _user_sheet_id(u)
+        _, rng = append_or_queue(user_sheet, user_row, u['name'])
+        undo.append({'sheet_id': user_sheet, 'rows': [user_row], 'range': rng})
     names = [u['name'] for u in targets]
     _reset_state(chat_id)
+    s['last_commit'] = undo
     return share, names, row['amount']
+
+
+# ── Undo ──────────────────────────────────────────────────────────────────────
+def _cells_match(actual_row, expected_row):
+    for i, expected in enumerate(expected_row):
+        actual = actual_row[i] if i < len(actual_row) else ''
+        sa, sb = str(actual).strip(), str(expected).strip()
+        if sa == sb:
+            continue
+        try:
+            if abs(float(sa.replace(',', '.')) - float(sb.replace(',', '.'))) < 0.005:
+                continue
+        except ValueError:
+            pass
+        return False
+    return True
+
+
+def _unqueue_rows(sheet_id, rows):
+    """Drop queued copies of rows that never reached the sheet."""
+    removed = 0
+    with _pending_lock:
+        for e in _pending:
+            if e['sheet_id'] != sheet_id:
+                continue
+            for r in rows:
+                if r in e['values']:
+                    e['values'].remove(r)
+                    removed += 1
+        if removed:
+            _pending[:] = [e for e in _pending if e['values']]
+            _save_pending()
+    return removed
+
+
+def undo_last_commit(chat_id, s):
+    """Delete the rows of the newest commit. None means nothing to undo,
+    otherwise the number of rows actually removed."""
+    entries = s.get('last_commit')
+    if not entries:
+        return None
+    s['last_commit'] = None
+    removed = 0
+    for e in entries:
+        sheet_id = e['sheet_id']
+        if sheet_id is None:
+            continue
+        if e['range'] is None:
+            removed += _unqueue_rows(sheet_id, e['rows'])
+            continue
+        start, end = e['range']
+        try:
+            ws = sheet_by_id(sheet_id)
+            # Delete only if the rows still hold exactly what was written
+            current = ws.get(f'A{start}:F{end}')
+            ok = (len(current) == len(e['rows'])
+                  and all(_cells_match(c, x) for c, x in zip(current, e['rows'])))
+            if not ok:
+                log.warning('undo: rows %s-%s of sheet %s changed — not deleting',
+                            start, end, sheet_id)
+                continue
+            ws.delete_rows(start, end)
+            removed += end - start + 1
+        except Exception:
+            log.exception('undo failed for sheet %s rows %s-%s', sheet_id, start, end)
+    return removed

@@ -14,7 +14,11 @@ registered_users = {}  # {chat_id: {name, role, sheet_id, language}}
 
 # Owner-toggled, stored in the Settings tab. no_guests means nobody outside the
 # owners is spending right now, so the "split with others?" question is skipped.
-settings = {'no_guests': True}
+# require_invite gates registration behind a one-time code from /invite.
+settings = {'no_guests': True, 'require_invite': True}
+
+# One-time invite codes for the QR registration flow: {code: created_at}
+invites = {}
 
 # ── Owner IDs ─────────────────────────────────────────────────────────────────
 _raw = os.environ.get('OWNER_IDS', '')

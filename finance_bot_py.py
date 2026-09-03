@@ -3,11 +3,13 @@ import gspread
 from datetime import datetime
 import threading
 from flask import Flask
+import io
 import json
 import logging
 import math
 import os
 import requests
+import secrets
 import sys
 import time
 
@@ -57,13 +59,15 @@ bot = telebot.TeleBot(bot_token)
 
 
 # ── Keyboard builders ─────────────────────────────────────────────────────────
-def create_category_keyboard():
+def create_category_keyboard(chat_id):
     kb = telebot.types.InlineKeyboardMarkup(row_width=2)
     # Index-based callback data: a category name can exceed Telegram's 64-byte
     # callback_data limit or collide with control callbacks like 'finish'.
     buttons = [telebot.types.InlineKeyboardButton(text=c, callback_data=f'cat_{i}')
                for i, c in enumerate(title_categories)]
     kb.add(*buttons)
+    kb.add(telebot.types.InlineKeyboardButton(
+        text=t('split_cancel_label', chat_id), callback_data='flow_cancel'))
     return kb
 
 
@@ -73,6 +77,8 @@ def create_question_keyboard(chat_id):
         telebot.types.InlineKeyboardButton(text=t('add_another_yes', chat_id), callback_data='add_another'),
         telebot.types.InlineKeyboardButton(text=t('add_another_no', chat_id), callback_data='finish'),
     )
+    kb.add(telebot.types.InlineKeyboardButton(text=t('undo_label', chat_id),
+                                              callback_data='undo_last'))
     return kb
 
 
@@ -125,6 +131,20 @@ def expire_callback(call):
     strip_keyboard(call)
 
 
+def edit_or_send(call, text, kb=None):
+    """Update the tapped message in place; fall back to a fresh message."""
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id,
+                              reply_markup=kb)
+    except Exception:
+        strip_keyboard(call)
+        bot.send_message(call.message.chat.id, text, reply_markup=kb)
+
+
+def fmt_amount(value):
+    return ('%.2f' % value).rstrip('0').rstrip('.')
+
+
 # ── Commands ──────────────────────────────────────────────────────────────────
 @bot.message_handler(commands=['start'])
 def start(message):
@@ -134,9 +154,15 @@ def start(message):
     if user:
         s['phase'] = state.PHASE_IDLE
         show_main_menu(chat_id)
-    else:
+        return
+    parts = (message.text or '').split(maxsplit=1)
+    payload = parts[1].strip() if len(parts) > 1 else ''
+    if (chat_id in state.OWNER_IDS or not state.settings['require_invite']
+            or consume_invite(payload)):
         s['phase'] = state.PHASE_AWAITING_NAME
         bot.send_message(chat_id, t('welcome_ask_name', chat_id))
+    else:
+        bot.send_message(chat_id, t('invite_required', chat_id))
 
 
 @bot.message_handler(commands=['reloadusers'])
@@ -153,6 +179,60 @@ def reloadusers(message):
                      t('users_reloaded', chat_id).format(count=len(registered_users),
                                                          cats=len(title_categories)),
                      reply_markup=create_main_menu_keyboard(chat_id))
+
+
+@bot.message_handler(commands=['cancel'])
+def cancel(message):
+    chat_id = message.chat.id
+    if not sheets.get_user(chat_id):
+        bot.send_message(chat_id, t('please_register', chat_id))
+        return
+    sheets.reset_flow(chat_id)
+    show_main_menu(chat_id, t('cancelled', chat_id))
+
+
+# ── Invites ───────────────────────────────────────────────────────────────────
+INVITE_TTL = 24 * 3600
+
+
+def consume_invite(code):
+    if not code:
+        return False
+    created = state.invites.pop(code, None)
+    return created is not None and time.time() - created < INVITE_TTL
+
+
+def make_qr(link):
+    try:
+        import qrcode
+        buf = io.BytesIO()
+        qrcode.make(link).save(buf)
+        buf.seek(0)
+        return buf
+    except Exception:
+        log.warning('qrcode unavailable — sending the invite as a plain link')
+        return None
+
+
+@bot.message_handler(commands=['invite'])
+def invite(message):
+    chat_id = message.chat.id
+    user = sheets.get_user(chat_id)
+    if not user or user['role'] != 'owner':
+        bot.send_message(chat_id, t('not_authorized', chat_id))
+        return
+    cutoff = time.time() - INVITE_TTL
+    for stale in [c for c, ts in state.invites.items() if ts < cutoff]:
+        state.invites.pop(stale, None)
+    code = secrets.token_urlsafe(8)
+    state.invites[code] = time.time()
+    link = f'https://t.me/{bot.get_me().username}?start={code}'
+    caption = t('invite_created', chat_id).format(link=link)
+    img = make_qr(link)
+    if img:
+        bot.send_photo(chat_id, img, caption=caption)
+    else:
+        bot.send_message(chat_id, caption)
 
 
 # ── Category callback ─────────────────────────────────────────────────────────
@@ -186,9 +266,8 @@ def split_no(call):
         expire_callback(call)
         return
     bot.answer_callback_query(call.id)
-    strip_keyboard(call)
-    bot.send_message(chat_id, t('add_another_prompt', chat_id),
-                     reply_markup=create_question_keyboard(chat_id))
+    edit_or_send(call, t('add_another_prompt', chat_id),
+                 create_question_keyboard(chat_id))
 
 
 @bot.callback_query_handler(func=lambda call: call.data == 'split_yes')
@@ -201,15 +280,14 @@ def split_yes(call):
     s['phase'] = state.PHASE_SELECTING_SPLIT
     s['split_with'] = set()
     bot.answer_callback_query(call.id)
-    strip_keyboard(call)
     if len(registered_users) <= 1:
-        bot.send_message(chat_id, t('no_other_users', chat_id))
         sheets.commit_expense(chat_id, s)
-        bot.send_message(chat_id, t('add_another_prompt', chat_id),
-                         reply_markup=create_question_keyboard(chat_id))
+        edit_or_send(call,
+                     t('no_other_users', chat_id) + '\n' + t('add_another_prompt', chat_id),
+                     create_question_keyboard(chat_id))
         return
-    bot.send_message(chat_id, t('split_select', chat_id),
-                     reply_markup=create_split_keyboard(chat_id, s['split_with']))
+    edit_or_send(call, t('split_select', chat_id),
+                 create_split_keyboard(chat_id, s['split_with']))
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('toggle_'))
@@ -247,9 +325,8 @@ def split_confirm(call):
             expire_callback(call)
             return
         bot.answer_callback_query(call.id)
-        strip_keyboard(call)
-        bot.send_message(chat_id, t('add_another_prompt', chat_id),
-                         reply_markup=create_question_keyboard(chat_id))
+        edit_or_send(call, t('add_another_prompt', chat_id),
+                     create_question_keyboard(chat_id))
         return
     result = sheets.commit_split_expense(chat_id, s)
     if result is None:
@@ -257,11 +334,10 @@ def split_confirm(call):
         return
     share, names, total_amount = result
     bot.answer_callback_query(call.id)
-    strip_keyboard(call)
     names_str = ', '.join(names)
     msg = t('split_result', chat_id).format(total=total_amount, names=names_str, share=share)
-    bot.send_message(chat_id, f'{msg}\n{t("add_another_prompt", chat_id)}',
-                     reply_markup=create_question_keyboard(chat_id))
+    edit_or_send(call, f'{msg}\n{t("add_another_prompt", chat_id)}',
+                 create_question_keyboard(chat_id))
 
 
 @bot.callback_query_handler(func=lambda call: call.data == 'split_cancel')
@@ -274,16 +350,13 @@ def split_cancel(call):
     s['phase'] = state.PHASE_AWAITING_SPLIT
     s['split_with'] = set()
     bot.answer_callback_query(call.id)
-    strip_keyboard(call)
     row = s['pending_row']
     kb = telebot.types.InlineKeyboardMarkup()
     kb.add(
         telebot.types.InlineKeyboardButton(text=t('split_yes_label', chat_id), callback_data='split_yes'),
         telebot.types.InlineKeyboardButton(text=t('split_no_label', chat_id), callback_data='split_no'),
     )
-    bot.send_message(chat_id,
-                     t('split_question', chat_id).format(amount=row.get('amount')),
-                     reply_markup=kb)
+    edit_or_send(call, t('split_question', chat_id).format(amount=row.get('amount')), kb)
 
 
 # ── Add-another / finish callbacks ────────────────────────────────────────────
@@ -293,9 +366,8 @@ def add_another(call):
     s = sheets.ensure_state(chat_id)
     s['phase'] = state.PHASE_IDLE
     bot.answer_callback_query(call.id)
-    strip_keyboard(call)
     # Go straight to category keyboard — user explicitly wants another expense
-    bot.send_message(chat_id, t('choose_category', chat_id), reply_markup=create_category_keyboard())
+    edit_or_send(call, t('choose_category', chat_id), create_category_keyboard(chat_id))
 
 
 @bot.callback_query_handler(func=lambda call: call.data == 'finish')
@@ -306,6 +378,29 @@ def finish(call):
     bot.answer_callback_query(call.id)
     strip_keyboard(call)
     show_main_menu(chat_id, t('data_saved', chat_id))
+
+
+@bot.callback_query_handler(func=lambda call: call.data == 'flow_cancel')
+def flow_cancel(call):
+    chat_id = call.message.chat.id
+    sheets.ensure_state(chat_id)
+    sheets.reset_flow(chat_id)
+    bot.answer_callback_query(call.id)
+    strip_keyboard(call)
+    show_main_menu(chat_id, t('cancelled', chat_id))
+
+
+@bot.callback_query_handler(func=lambda call: call.data == 'undo_last')
+def undo_last(call):
+    chat_id = call.message.chat.id
+    s = sheets.ensure_state(chat_id)
+    removed = sheets.undo_last_commit(chat_id, s)
+    if removed is None:
+        expire_callback(call)
+        return
+    bot.answer_callback_query(call.id)
+    strip_keyboard(call)
+    show_main_menu(chat_id, t('undo_done' if removed else 'undo_failed', chat_id))
 
 
 # ── Catch-all message handler ─────────────────────────────────────────────────
@@ -398,7 +493,9 @@ def handle_add_expense_button(message):
     if not sheets.get_user(chat_id):
         bot.send_message(chat_id, t('please_register', chat_id))
         return
-    bot.send_message(chat_id, t('choose_category', chat_id), reply_markup=create_category_keyboard())
+    sheets.reset_flow(chat_id)
+    bot.send_message(chat_id, t('choose_category', chat_id),
+                     reply_markup=create_category_keyboard(chat_id))
 
 
 def handle_my_expenses(message):
@@ -420,18 +517,39 @@ def handle_my_expenses(message):
     total_rub = formula_row[5] if len(formula_row) > 5 else '0'   # F2 = Total RUB
     # Data rows start at index 2 (row 3 in sheet)
     data_rows = [r for r in all_data[2:] if any(r)]
-    last_5 = data_rows[-5:]
+
+    now = datetime.now()
+    month_total = 0.0
+    by_category = {}
+    for row in data_rows:
+        try:
+            day = datetime.strptime(row[0], '%d/%m/%Y')
+            value = float(str(row[2]).replace(',', '.').replace('\xa0', '').replace(' ', ''))
+        except (ValueError, IndexError):
+            continue
+        if (day.year, day.month) == (now.year, now.month):
+            month_total += value
+            cat = row[1] if len(row) > 1 else ''
+            by_category[cat] = by_category.get(cat, 0.0) + value
+
     lines = []
-    for row in last_5:
+    for row in data_rows[-5:]:
         date   = row[0] if len(row) > 0 else ''
         cat    = row[1] if len(row) > 1 else ''
         amount = row[2] if len(row) > 2 else ''
         comment_val = row[3] if len(row) > 3 else ''   # D = comment
         suffix = f' — {comment_val}' if comment_val else ''
         lines.append(f'{date} | {cat} | {amount} RM{suffix}')
-    header = t('my_expenses_header', chat_id).format(total_rm=total_rm, total_rub=total_rub)
-    body = '\n'.join(lines) if lines else t('no_expenses_yet', chat_id)
-    bot.send_message(chat_id, f'{header}\n{body}')
+
+    parts = [t('my_expenses_header', chat_id).format(total_rm=total_rm, total_rub=total_rub),
+             '',
+             t('month_summary', chat_id).format(total=fmt_amount(month_total))]
+    for cat, value in sorted(by_category.items(), key=lambda kv: -kv[1]):
+        parts.append(f'  {cat}: {fmt_amount(value)} RM')
+    parts.append('')
+    parts.append(t('last_entries', chat_id))
+    parts.append('\n'.join(lines) if lines else t('no_expenses_yet', chat_id))
+    bot.send_message(chat_id, '\n'.join(parts))
 
 
 def handle_no_guests_toggle(message):
@@ -466,6 +584,34 @@ def handle_language_toggle(message):
 
 
 # ── Infrastructure ────────────────────────────────────────────────────────────
+COMMAND_DESCRIPTIONS = {
+    'start':       {'en': 'Start / show the menu',    'ru': 'Старт / главное меню'},
+    'cancel':      {'en': 'Cancel the current entry', 'ru': 'Отменить текущий ввод'},
+    'invite':      {'en': 'Create an invite QR (owners)',
+                    'ru': 'Создать QR-приглашение (владельцы)'},
+    'reloadusers': {'en': 'Reload users and categories (owners)',
+                    'ru': 'Перезагрузить пользователей и категории (владельцы)'},
+}
+
+
+def register_bot_commands():
+    def cmds(names, lang):
+        return [telebot.types.BotCommand(n, COMMAND_DESCRIPTIONS[n][lang])
+                for n in names]
+    try:
+        bot.set_my_commands(cmds(['start', 'cancel'], 'en'))
+        bot.set_my_commands(cmds(['start', 'cancel'], 'ru'), language_code='ru')
+    except Exception:
+        log.warning('could not register the public command menu')
+    owner_names = ['start', 'cancel', 'invite', 'reloadusers']
+    for uid in state.OWNER_IDS:
+        try:
+            bot.set_my_commands(cmds(owner_names, 'en'),
+                                scope=telebot.types.BotCommandScopeChat(uid))
+        except Exception:
+            pass  # the owner has not talked to the bot yet
+
+
 def run_bot():
     bot.infinity_polling()
 
@@ -494,6 +640,7 @@ if __name__ == '__main__':
     sheets.load_registered_users()
     sheets.load_settings()
     sheets.start_retry_worker()
+    register_bot_commands()
 
     threading.Thread(target=run_bot, daemon=True).start()
     threading.Thread(target=self_ping, daemon=True).start()

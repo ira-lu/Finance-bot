@@ -82,6 +82,13 @@ def create_question_keyboard(chat_id):
     return kb
 
 
+def create_cancel_keyboard(chat_id):
+    kb = telebot.types.InlineKeyboardMarkup()
+    kb.add(telebot.types.InlineKeyboardButton(
+        text=t('split_cancel_label', chat_id), callback_data='flow_cancel'))
+    return kb
+
+
 def create_split_keyboard(chat_id, split_with):
     kb = telebot.types.InlineKeyboardMarkup(row_width=1)
     for uid, udata in registered_users.items():
@@ -134,15 +141,26 @@ def expire_callback(call):
 def edit_or_send(call, text, kb=None):
     """Update the tapped message in place; fall back to a fresh message."""
     try:
-        bot.edit_message_text(text, call.message.chat.id, call.message.message_id,
-                              reply_markup=kb)
+        return bot.edit_message_text(text, call.message.chat.id,
+                                     call.message.message_id, reply_markup=kb)
     except Exception:
         strip_keyboard(call)
-        bot.send_message(call.message.chat.id, text, reply_markup=kb)
+        return bot.send_message(call.message.chat.id, text, reply_markup=kb)
 
 
 def fmt_amount(value):
     return ('%.2f' % value).rstrip('0').rstrip('.')
+
+
+def clear_cancel_button(chat_id, s):
+    """Remove the amount prompt's cancel button once it can no longer apply."""
+    mid = s.get('cancel_msg_id')
+    s['cancel_msg_id'] = None
+    if mid:
+        try:
+            bot.edit_message_reply_markup(chat_id, mid, reply_markup=None)
+        except Exception:
+            pass
 
 
 # ── Commands ──────────────────────────────────────────────────────────────────
@@ -187,6 +205,7 @@ def cancel(message):
     if not sheets.get_user(chat_id):
         bot.send_message(chat_id, t('please_register', chat_id))
         return
+    clear_cancel_button(chat_id, sheets.ensure_state(chat_id))
     sheets.reset_flow(chat_id)
     show_main_menu(chat_id, t('cancelled', chat_id))
 
@@ -253,8 +272,9 @@ def handle_category_callback(call):
     s['category'] = category
     s['phase'] = state.PHASE_CAT_SELECTED
     bot.answer_callback_query(call.id)
-    strip_keyboard(call)
-    bot.send_message(chat_id, t('enter_amount', chat_id).format(cat=category))
+    sent = edit_or_send(call, t('enter_amount', chat_id).format(cat=category),
+                        create_cancel_keyboard(chat_id))
+    s['cancel_msg_id'] = getattr(sent, 'message_id', call.message.message_id)
 
 
 # ── Split-flow callbacks ──────────────────────────────────────────────────────
@@ -383,7 +403,8 @@ def finish(call):
 @bot.callback_query_handler(func=lambda call: call.data == 'flow_cancel')
 def flow_cancel(call):
     chat_id = call.message.chat.id
-    sheets.ensure_state(chat_id)
+    s = sheets.ensure_state(chat_id)
+    s['cancel_msg_id'] = None
     sheets.reset_flow(chat_id)
     bot.answer_callback_query(call.id)
     strip_keyboard(call)
@@ -462,6 +483,7 @@ def handle_amount_input(message, s):
         bot.send_message(chat_id, t('invalid_amount', chat_id))
         return
 
+    clear_cancel_button(chat_id, s)
     formatted_date = datetime.fromtimestamp(message.date).strftime('%d/%m/%Y')
     s['amount'] = amount
     s['comment'] = comment
@@ -493,6 +515,7 @@ def handle_add_expense_button(message):
     if not sheets.get_user(chat_id):
         bot.send_message(chat_id, t('please_register', chat_id))
         return
+    clear_cancel_button(chat_id, sheets.ensure_state(chat_id))
     sheets.reset_flow(chat_id)
     bot.send_message(chat_id, t('choose_category', chat_id),
                      reply_markup=create_category_keyboard(chat_id))

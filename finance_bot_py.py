@@ -12,7 +12,8 @@ import time
 import state
 import sheets
 from state import registered_users
-from strings import t, ADD_EXPENSE_LABELS, MY_EXPENSES_LABELS, LANG_TOGGLE_LABELS
+from strings import (t, checkbox_label, ADD_EXPENSE_LABELS, MY_EXPENSES_LABELS,
+                     LANG_TOGGLE_LABELS, NO_GUESTS_LABELS)
 
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s %(levelname)s %(name)s: %(message)s')
@@ -80,6 +81,10 @@ def create_main_menu_keyboard(chat_id):
         telebot.types.KeyboardButton(t('btn_add_expense', chat_id)),
         telebot.types.KeyboardButton(t('btn_my_expenses', chat_id)),
     )
+    user = registered_users.get(chat_id)
+    if user and user['role'] == 'owner':
+        kb.row(telebot.types.KeyboardButton(
+            checkbox_label('btn_no_guests', chat_id, state.settings['no_guests'])))
     kb.row(telebot.types.KeyboardButton(t('btn_lang_toggle', chat_id)))
     return kb
 
@@ -111,7 +116,9 @@ def reloadusers(message):
         bot.send_message(chat_id, t('not_authorized', chat_id))
         return
     sheets.load_registered_users()
-    bot.send_message(chat_id, t('users_reloaded', chat_id).format(count=len(registered_users)))
+    sheets.load_settings()
+    bot.send_message(chat_id, t('users_reloaded', chat_id).format(count=len(registered_users)),
+                     reply_markup=create_main_menu_keyboard(chat_id))
 
 
 # ── Category callback ─────────────────────────────────────────────────────────
@@ -248,6 +255,9 @@ def dispatch_message(message):
     if text in LANG_TOGGLE_LABELS:
         handle_language_toggle(message)
         return
+    if text in NO_GUESTS_LABELS:
+        handle_no_guests_toggle(message)
+        return
     if text in ADD_EXPENSE_LABELS:
         handle_add_expense_button(message)
         return
@@ -303,8 +313,15 @@ def handle_amount_input(message, s):
         'amount': amount,
         'comment': comment,
     }
-    s['phase'] = state.PHASE_AWAITING_SPLIT
+    if state.settings['no_guests']:
+        # Owners marked that nobody else is spending — save without asking
+        sheets.commit_expense(chat_id, s)
+        bot.send_message(chat_id,
+                         f'{t("data_saved", chat_id)}\n{t("add_another_prompt", chat_id)}',
+                         reply_markup=create_question_keyboard(chat_id))
+        return
 
+    s['phase'] = state.PHASE_AWAITING_SPLIT
     kb = telebot.types.InlineKeyboardMarkup()
     kb.add(
         telebot.types.InlineKeyboardButton(text=t('split_yes_label', chat_id), callback_data='split_yes'),
@@ -353,6 +370,18 @@ def handle_my_expenses(message):
     bot.send_message(chat_id, f'{header}\n{body}')
 
 
+def handle_no_guests_toggle(message):
+    chat_id = message.chat.id
+    user = registered_users.get(chat_id)
+    if not user or user['role'] != 'owner':
+        bot.send_message(chat_id, t('not_authorized', chat_id))
+        return
+    no_guests = not state.settings['no_guests']
+    sheets.set_setting('no_guests', no_guests)
+    bot.send_message(chat_id, t('guests_off' if no_guests else 'guests_on', chat_id),
+                     reply_markup=create_main_menu_keyboard(chat_id))
+
+
 def handle_language_toggle(message):
     chat_id = message.chat.id
     user = registered_users.get(chat_id)
@@ -399,6 +428,7 @@ def home():
 
 if __name__ == '__main__':
     sheets.load_registered_users()
+    sheets.load_settings()
     sheets.start_retry_worker()
 
     threading.Thread(target=run_bot, daemon=True).start()

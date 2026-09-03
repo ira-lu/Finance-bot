@@ -7,7 +7,8 @@ import time
 
 import gspread
 import state
-from state import user_states, registered_users, OWNER_IDS, PHASE_UNREGISTERED, PHASE_IDLE
+from state import (user_states, registered_users, settings, OWNER_IDS,
+                   PHASE_UNREGISTERED, PHASE_IDLE)
 
 log = logging.getLogger(__name__)
 
@@ -17,6 +18,8 @@ _sheet1 = None
 SHEET1_ID = None
 
 USERS_HEADER = ['telegram_id', 'name', 'role', 'language', 'sheet_id']
+SETTINGS_SHEET = 'Settings'
+SETTINGS_HEADER = ['setting', 'value']
 
 # ── Worksheet lookup ──────────────────────────────────────────────────────────
 # Worksheets are addressed by sheet id, never by a title cached at startup:
@@ -224,6 +227,50 @@ def register_new_user(chat_id, name, lang='en'):
     users_sheet.append_row([str(chat_id), name, role, lang, str(ws.id)])
     registered_users[chat_id] = {'name': name, 'role': role,
                                  'sheet_id': ws.id, 'language': lang}
+
+
+# ── Settings ──────────────────────────────────────────────────────────────────
+def _get_or_create_settings_sheet():
+    try:
+        return _work_sheet.worksheet(SETTINGS_SHEET)
+    except gspread.exceptions.WorksheetNotFound:
+        ws = _work_sheet.add_worksheet(title=SETTINGS_SHEET, rows=20, cols=2)
+        with _ws_lock:
+            _ws_cache[ws.id] = ws
+        _write_settings(ws)
+        return ws
+
+
+def _write_settings(ws):
+    rows = [SETTINGS_HEADER] + [[key, 'TRUE' if value else 'FALSE']
+                                for key, value in sorted(settings.items())]
+    ws.update(f'A1:B{len(rows)}', rows)
+
+
+def load_settings():
+    """Read the Settings tab into state.settings. Booleans only."""
+    ws = _get_or_create_settings_sheet()
+    seen = set()
+    for row in ws.get_all_values()[1:]:
+        if not row or not row[0].strip():
+            continue
+        key = row[0].strip()
+        if key not in settings:
+            continue
+        raw = row[1].strip() if len(row) > 1 else ''
+        settings[key] = raw.upper() in ('TRUE', '1', 'YES', 'ON')
+        seen.add(key)
+    if seen != set(settings):
+        _write_settings(ws)     # tab predates a setting, give it a row
+    log.info('settings: %s', settings)
+
+
+def set_setting(key, value):
+    settings[key] = value
+    try:
+        _write_settings(_get_or_create_settings_sheet())
+    except Exception:
+        log.exception('could not save setting %r — it holds until the next restart', key)
 
 
 def unique_sheet_name(base_name):

@@ -48,6 +48,12 @@ STRINGS = {
     'btn_my_expenses':     {'en': 'My expenses',     'ru': 'Мои расходы'},
     # btn_lang_toggle shows the OPPOSITE language (what you will switch TO)
     'btn_lang_toggle':     {'en': '🇷🇺 RU',           'ru': '🇬🇧 EN'},
+    # Owners only — checked means "no guests around, don't ask about splitting"
+    'btn_no_guests':       {'en': 'No guests',        'ru': 'Без гостей'},
+    'guests_off':          {'en': 'No guests — expenses are saved without asking about splitting.',
+                            'ru': 'Гостей нет — расходы сохраняются без вопроса о разделении.'},
+    'guests_on':           {'en': 'Guests are around — you will be asked about splitting again.',
+                            'ru': 'Гости есть — бот снова будет спрашивать о разделении.'},
     # My expenses summary
     'my_expenses_header':  {'en': 'Your expenses:\nTotal: {total_rm} RM (~{total_rub} RUB)\n\nLast 5 entries:',
                             'ru': 'Ваши расходы:\nИтого: {total_rm} RM (~{total_rub} RUB)\n\nПоследние 5 записей:'},
@@ -57,10 +63,17 @@ STRINGS = {
     'lang_switched_ru':    {'en': 'Язык изменён на русский.',   'ru': 'Язык изменён на русский.'},
 }
 
+CHECKED, UNCHECKED = '☑', '☐'
+
 # Pre-computed label sets for fast matching in dispatch_message
 ADD_EXPENSE_LABELS = {STRINGS['btn_add_expense']['en'], STRINGS['btn_add_expense']['ru']}
 MY_EXPENSES_LABELS = {STRINGS['btn_my_expenses']['en'], STRINGS['btn_my_expenses']['ru']}
 LANG_TOGGLE_LABELS = {STRINGS['btn_lang_toggle']['en'], STRINGS['btn_lang_toggle']['ru']}
+# Both boxes in both languages — the label carries the state, so it changes as
+# it is toggled and every variant has to be recognised on the way back.
+NO_GUESTS_LABELS = {f'{box} {text}'
+                    for box in (CHECKED, UNCHECKED)
+                    for text in STRINGS['btn_no_guests'].values()}
 
 
 def t(key, chat_id):
@@ -69,3 +82,8 @@ def t(key, chat_id):
     lang = user.get('language', 'en') if user else 'en'
     entry = STRINGS.get(key, {})
     return entry.get(lang) or entry.get('en', f'[{key}]')
+
+
+def checkbox_label(key, chat_id, checked):
+    """Localised button label prefixed with a checked or unchecked box."""
+    return f'{CHECKED if checked else UNCHECKED} {t(key, chat_id)}'

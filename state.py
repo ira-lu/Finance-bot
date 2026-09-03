@@ -12,6 +12,10 @@ PHASE_SELECTING_SPLIT = 'selecting_split'
 user_states = {}       # {chat_id: {phase, category, amount, comment, split_with, pending_row}}
 registered_users = {}  # {chat_id: {name, role, sheet_id, language}}
 
+# Owner-toggled, stored in the Settings tab. no_guests means nobody outside the
+# owners is spending right now, so the "split with others?" question is skipped.
+settings = {'no_guests': True}
+
 # ── Owner IDs ─────────────────────────────────────────────────────────────────
 _raw = os.environ.get('OWNER_IDS', '')
 OWNER_IDS = set(int(x.strip()) for x in _raw.split(',') if x.strip())

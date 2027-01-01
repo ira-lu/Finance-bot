@@ -5,6 +5,7 @@ import re
 import tempfile
 import threading
 import time
+from datetime import datetime
 
 import gspread
 import state
@@ -19,6 +20,7 @@ _sheet1 = None
 SHEET1_ID = None
 
 USERS_HEADER = ['telegram_id', 'name', 'role', 'language', 'sheet_id']
+PAYER_HEADER = 'paid by'
 SETTINGS_SHEET = 'Settings'
 SETTINGS_HEADER = ['setting', 'value']
 
@@ -99,6 +101,12 @@ def _blank_state():
         'split_with': set(),
         'pending_row': {},
         'last_commit': None,
+        'last_notified': None,
+        'payer': None,
+        'last_split': set(),
+        'split_msg_id': None,
+        'settle': None,
+        'cleanup': None,
     }
 
 
@@ -133,6 +141,10 @@ def _reset_state(chat_id):
     s['comment'] = ''
     s['split_with'] = set()
     s['pending_row'] = {}
+    s['payer'] = None
+    s['split_msg_id'] = None
+    s['settle'] = None
+    s['cleanup'] = None
 
 
 def reset_flow(chat_id):
@@ -144,6 +156,20 @@ def reset_flow(chat_id):
 # ── Sheet helpers ─────────────────────────────────────────────────────────────
 def _is_guest_tag(role):
     return 'guest' if role == 'guest' else ''
+
+
+def ensure_payer_column():
+    """Give Sheet1 its 'paid by' column (G) if it is not there yet."""
+    try:
+        if _sheet1.col_count < 7:
+            _sheet1.add_cols(7 - _sheet1.col_count)
+        header = _sheet1.acell('G1').value
+        if not header:
+            _sheet1.update('G1', [[PAYER_HEADER]])
+        elif header != PAYER_HEADER:
+            log.warning('Sheet1 column G is headed %r, expected %r', header, PAYER_HEADER)
+    except Exception:
+        log.exception('could not prepare the payer column')
 
 
 def get_or_create_user_sheet(name):
@@ -481,7 +507,7 @@ def commit_expense(chat_id, s):
     comment = row.get('comment', '')
     undo = []
     sheet1_row = [row['date'], row['category'], row['amount'],
-                  user['name'], _is_guest_tag(user['role']), comment]
+                  user['name'], _is_guest_tag(user['role']), comment, user['name']]
     _, rng = append_or_queue(SHEET1_ID, sheet1_row, 'Sheet1')
     undo.append({'sheet_id': SHEET1_ID, 'rows': [sheet1_row], 'range': rng})
     # Per-user sheet: col D = comment, cols E & F have SUM/GOOGLEFINANCE formulas in row 2
@@ -494,38 +520,120 @@ def commit_expense(chat_id, s):
     return True
 
 
-def commit_split_expense(chat_id, s):
-    """Write one share per participant; None if the row was already committed."""
+def split_shares(amount, uids):
+    """Equal shares that add up to the amount; leftover cents go to the first uids."""
+    base, extra = divmod(round(amount * 100), len(uids))
+    return {uid: (base + (i < extra)) / 100 for i, uid in enumerate(uids)}
+
+
+def guest_debt_changes(amount, shares, payer):
+    """{guest uid: signed RM}; positive means the guest owes the owners more."""
+    changes = {}
+    for uid in {payer, *shares}:
+        if registered_users[uid]['role'] == 'owner':
+            continue
+        delta = round(shares.get(uid, 0) - (amount if uid == payer else 0), 2)
+        if delta:
+            changes[uid] = delta
+    return changes
+
+
+def commit_shared_expense(chat_id, s):
+    """Write a paid-by/split expense; None if it was already committed."""
+    payer_id = s['payer']
+    # Payer first, so the leftover cents are theirs
+    uids = sorted(s['split_with'], key=lambda uid: uid != payer_id)
     row = _take_pending_row(s)
     if row is None:
         return None
     comment = row.get('comment', '')
-    all_ids = s['split_with'] | {chat_id}
-    share = round(row['amount'] / len(all_ids), 2)
-    targets = [registered_users[uid] for uid in all_ids]
-    undo = []
-    sheet1_rows = [[row['date'], row['category'], share,
-                    u['name'], _is_guest_tag(u['role']), comment]
-                   for u in targets]
+    payer = registered_users[payer_id]
+    shares = split_shares(row['amount'], uids)
+    changes = guest_debt_changes(row['amount'], shares, payer_id)
+
+    sheet1_rows = []
+    for uid, share in shares.items():
+        u = registered_users[uid]
+        sheet1_rows.append([row['date'], row['category'], share, u['name'],
+                            _is_guest_tag(u['role']), comment, payer['name']])
+    # Owner pages hold their own spending, guest pages hold the debt
+    personal = {uid: share for uid, share in shares.items()
+                if registered_users[uid]['role'] == 'owner'}
+    personal.update(changes)
+
     _, rng = append_or_queue(SHEET1_ID, sheet1_rows, 'Sheet1')
-    undo.append({'sheet_id': SHEET1_ID, 'rows': sheet1_rows, 'range': rng})
-    for u in targets:
-        user_row = [row['date'], row['category'], share, comment]
+    undo = [{'sheet_id': SHEET1_ID, 'rows': sheet1_rows, 'range': rng}]
+    for uid, value in personal.items():
+        u = registered_users[uid]
+        user_row = [row['date'], row['category'], value, comment]
         user_sheet = _user_sheet_id(u)
         _, rng = append_or_queue(user_sheet, user_row, u['name'])
         undo.append({'sheet_id': user_sheet, 'rows': [user_row], 'range': rng})
-    names = [u['name'] for u in targets]
     _reset_state(chat_id)
+    s['last_split'] = set(uids)
     s['last_commit'] = undo
-    return share, names, row['amount']
+    return {'row': row, 'payer': payer_id, 'shares': shares, 'changes': changes}
+
+
+# ── Guest debts ───────────────────────────────────────────────────────────────
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def read_debt(uid):
+    """Balance (positive = guest owes), MYR/RUB rate or None, data rows, and
+    whether queued rows are still missing from the page."""
+    ws = get_user_sheet(uid)
+    if ws is None:
+        raise gspread.exceptions.WorksheetNotFound(f'no page for {uid}')
+    values = ws.get('A2:F', value_render_option='UNFORMATTED_VALUE',
+                    date_time_render_option='FORMATTED_STRING')
+    head = values[0] if values else []
+    rows = [r for r in values[1:] if len(r) > 2 and _is_number(r[2])]
+    rate = None
+    if len(head) > 5 and _is_number(head[4]) and _is_number(head[5]) and head[4]:
+        rate = head[5] / head[4]
+    return {'balance': round(sum(r[2] for r in rows), 2), 'rate': rate,
+            'rows': rows, 'stale': _has_pending(ws.id)}
+
+
+def commit_settlement(s, uid, delta, date, label, comment):
+    """Add a repayment row to a guest page."""
+    u = registered_users[uid]
+    sheet_id = _user_sheet_id(u)
+    row = [date, label, delta, comment]
+    _, rng = append_or_queue(sheet_id, row, u['name'])
+    s['last_commit'] = [{'sheet_id': sheet_id, 'rows': [row], 'range': rng}]
+
+
+def clean_guest_page(uid, balance, date, label):
+    """Wipe a guest page below the formula row and carry a balance over. Raises on failure."""
+    u = registered_users[uid]
+    ws = sheet_by_id(_user_sheet_id(u), refresh=True)
+    # E3:F may hold manual notes, and older pages have an E2 that skips rows
+    ws.batch_clear(['A3:F'])
+    ws.update('E2', [['=SUM(C3:C)']], value_input_option='USER_ENTERED')
+    with _pending_lock:
+        _pending[:] = [e for e in _pending if e['sheet_id'] != ws.id]
+        _save_pending()
+    if balance:
+        append_or_queue(ws.id, [date, label, balance, ''], u['name'])
 
 
 # ── Undo ──────────────────────────────────────────────────────────────────────
+def _same_date(a, b):
+    try:
+        return datetime.strptime(a, '%d/%m/%Y') == datetime.strptime(b, '%d/%m/%Y')
+    except ValueError:
+        return False
+
+
 def _cells_match(actual_row, expected_row):
     for i, expected in enumerate(expected_row):
         actual = actual_row[i] if i < len(actual_row) else ''
         sa, sb = str(actual).strip(), str(expected).strip()
-        if sa == sb:
+        # A cell may display the date unpadded: 1/1/2027
+        if sa == sb or _same_date(sa, sb):
             continue
         try:
             if abs(float(sa.replace(',', '.')) - float(sb.replace(',', '.'))) < 0.005:
@@ -572,7 +680,8 @@ def undo_last_commit(chat_id, s):
         try:
             ws = sheet_by_id(sheet_id)
             # Delete only if the rows still hold exactly what was written
-            current = ws.get(f'A{start}:F{end}')
+            current = ws.get(f'A{start}:G{end}', value_render_option='UNFORMATTED_VALUE',
+                             date_time_render_option='FORMATTED_STRING')
             ok = (len(current) == len(e['rows'])
                   and all(_cells_match(c, x) for c, x in zip(current, e['rows'])))
             if not ok:

@@ -17,7 +17,7 @@ import state
 import sheets
 from state import registered_users
 from strings import (t, checkbox_label, ADD_EXPENSE_LABELS, MY_EXPENSES_LABELS,
-                     LANG_TOGGLE_LABELS, NO_GUESTS_LABELS)
+                     LANG_TOGGLE_LABELS, NO_GUESTS_LABELS, DEBTS_LABELS)
 
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s %(levelname)s %(name)s: %(message)s')
@@ -67,7 +67,7 @@ def create_category_keyboard(chat_id):
                for i, c in enumerate(title_categories)]
     kb.add(*buttons)
     kb.add(telebot.types.InlineKeyboardButton(
-        text=t('split_cancel_label', chat_id), callback_data='flow_cancel'))
+        text=t('cancel_label', chat_id), callback_data='flow_cancel'))
     return kb
 
 
@@ -85,37 +85,45 @@ def create_question_keyboard(chat_id):
 def create_cancel_keyboard(chat_id):
     kb = telebot.types.InlineKeyboardMarkup()
     kb.add(telebot.types.InlineKeyboardButton(
-        text=t('split_cancel_label', chat_id), callback_data='flow_cancel'))
+        text=t('cancel_label', chat_id), callback_data='flow_cancel'))
     return kb
 
 
-def create_split_keyboard(chat_id, split_with):
-    kb = telebot.types.InlineKeyboardMarkup(row_width=1)
-    for uid, udata in registered_users.items():
-        if uid == chat_id:
-            continue
-        checked = uid in split_with
-        label = f"{'[x]' if checked else '[ ]'} {udata['name']}"
-        kb.add(telebot.types.InlineKeyboardButton(
-            text=label, callback_data=f'toggle_{uid}'))
-    kb.add(telebot.types.InlineKeyboardButton(
-        text=t('split_confirm_label', chat_id), callback_data='split_confirm'))
-    kb.add(telebot.types.InlineKeyboardButton(
-        text=t('split_cancel_label', chat_id), callback_data='split_cancel'))
+def inline_keyboard(*rows):
+    """Inline keyboard from rows of (text, callback_data) pairs."""
+    kb = telebot.types.InlineKeyboardMarkup()
+    for row in rows:
+        kb.row(*[telebot.types.InlineKeyboardButton(text=text, callback_data=data)
+                 for text, data in row])
     return kb
+
+
+def create_split_keyboard(chat_id, s):
+    rows = [[(t('payer_label', chat_id).format(name=registered_users[s['payer']]['name']),
+              'pick_payer')]]
+    for uid, u in registered_users.items():
+        box = '[x]' if uid in s['split_with'] else '[ ]'
+        rows.append([(f"{box} {u['name']}", f'toggle_{uid}')])
+    rows.append([(t('save_label', chat_id), 'split_save'),
+                 (t('cancel_label', chat_id), 'flow_cancel')])
+    return inline_keyboard(*rows)
+
+
+def is_owner(chat_id):
+    user = registered_users.get(chat_id)
+    return bool(user) and user['role'] == 'owner'
 
 
 def create_main_menu_keyboard(chat_id):
     kb = telebot.types.ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True)
-    kb.row(
-        telebot.types.KeyboardButton(t('btn_add_expense', chat_id)),
-        telebot.types.KeyboardButton(t('btn_my_expenses', chat_id)),
-    )
-    user = registered_users.get(chat_id)
-    if user and user['role'] == 'owner':
-        kb.row(telebot.types.KeyboardButton(
-            checkbox_label('btn_no_guests', chat_id, state.settings['no_guests'])))
-    kb.row(telebot.types.KeyboardButton(t('btn_lang_toggle', chat_id)))
+    button = telebot.types.KeyboardButton
+    if is_owner(chat_id):
+        kb.row(button(t('btn_add_expense', chat_id)), button(t('btn_my_expenses', chat_id)))
+        kb.row(button(t('btn_debts', chat_id)),
+               button(checkbox_label('btn_no_guests', chat_id, state.settings['no_guests'])))
+    else:
+        kb.row(button(t('btn_add_expense', chat_id)), button(t('btn_debts', chat_id)))
+    kb.row(button(t('btn_lang_toggle', chat_id)))
     return kb
 
 
@@ -277,106 +285,364 @@ def handle_category_callback(call):
     s['cancel_msg_id'] = getattr(sent, 'message_id', call.message.message_id)
 
 
-# ── Split-flow callbacks ──────────────────────────────────────────────────────
-@bot.callback_query_handler(func=lambda call: call.data == 'split_no')
-def split_no(call):
-    chat_id = call.message.chat.id
-    s = sheets.ensure_state(chat_id)
-    if not sheets.commit_expense(chat_id, s):
-        expire_callback(call)
-        return
-    bot.answer_callback_query(call.id)
-    edit_or_send(call, t('add_another_prompt', chat_id),
-                 create_question_keyboard(chat_id))
+# ── Payer / split screen ──────────────────────────────────────────────────────
+def split_header(chat_id, s):
+    row = s['pending_row']
+    return t('split_header', chat_id).format(cat=row['category'],
+                                             amount=fmt_amount(row['amount']))
 
 
-@bot.callback_query_handler(func=lambda call: call.data == 'split_yes')
-def split_yes(call):
-    chat_id = call.message.chat.id
-    s = sheets.ensure_state(chat_id)
-    if not s['pending_row']:
+def split_screen_state(call):
+    """State behind a tapped split screen, or None if that screen is outdated."""
+    s = sheets.ensure_state(call.message.chat.id)
+    if (s['phase'] != state.PHASE_SELECTING_SPLIT or not s['pending_row']
+            or s['split_msg_id'] != call.message.message_id
+            or s['payer'] not in registered_users):
         expire_callback(call)
-        return
-    s['phase'] = state.PHASE_SELECTING_SPLIT
-    s['split_with'] = set()
-    bot.answer_callback_query(call.id)
-    if len(registered_users) <= 1:
-        sheets.commit_expense(chat_id, s)
-        edit_or_send(call,
-                     t('no_other_users', chat_id) + '\n' + t('add_another_prompt', chat_id),
-                     create_question_keyboard(chat_id))
-        return
-    edit_or_send(call, t('split_select', chat_id),
-                 create_split_keyboard(chat_id, s['split_with']))
+        return None
+    return s
+
+
+def redraw_split(call, s):
+    chat_id = call.message.chat.id
+    sent = edit_or_send(call, split_header(chat_id, s), create_split_keyboard(chat_id, s))
+    s['split_msg_id'] = sent.message_id
 
 
 @bot.callback_query_handler(func=lambda call: call.data.startswith('toggle_'))
 def handle_toggle(call):
-    chat_id = call.message.chat.id
-    s = sheets.ensure_state(chat_id)
-    if s['phase'] != state.PHASE_SELECTING_SPLIT or not s['pending_row']:
-        expire_callback(call)
+    s = split_screen_state(call)
+    if not s:
         return
-    try:
-        target_uid = int(call.data.split('_', 1)[1])
-    except (ValueError, IndexError):
-        bot.answer_callback_query(call.id)
-        return
-    if target_uid in s['split_with']:
-        s['split_with'].discard(target_uid)
-    else:
-        s['split_with'].add(target_uid)
     bot.answer_callback_query(call.id)
-    try:
-        bot.edit_message_reply_markup(
-            chat_id, call.message.message_id,
-            reply_markup=create_split_keyboard(chat_id, s['split_with']))
-    except Exception:
-        bot.send_message(chat_id, t('split_select', chat_id),
-                         reply_markup=create_split_keyboard(chat_id, s['split_with']))
+    uid = int(call.data.split('_', 1)[1])
+    if uid in registered_users:
+        s['split_with'] ^= {uid}
+    redraw_split(call, s)
 
 
-@bot.callback_query_handler(func=lambda call: call.data == 'split_confirm')
-def split_confirm(call):
-    chat_id = call.message.chat.id
-    s = sheets.ensure_state(chat_id)
-    if not s['split_with']:
-        if not sheets.commit_expense(chat_id, s):
-            expire_callback(call)
-            return
-        bot.answer_callback_query(call.id)
-        edit_or_send(call, t('add_another_prompt', chat_id),
-                     create_question_keyboard(chat_id))
+@bot.callback_query_handler(func=lambda call: call.data == 'pick_payer')
+def pick_payer(call):
+    s = split_screen_state(call)
+    if not s:
         return
-    result = sheets.commit_split_expense(chat_id, s)
+    bot.answer_callback_query(call.id)
+    rows = [[(u['name'], f'payer_{uid}')] for uid, u in registered_users.items()]
+    sent = edit_or_send(call, t('payer_select', call.message.chat.id), inline_keyboard(*rows))
+    s['split_msg_id'] = sent.message_id
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('payer_'))
+def set_payer(call):
+    s = split_screen_state(call)
+    if not s:
+        return
+    bot.answer_callback_query(call.id)
+    uid = int(call.data.split('_', 1)[1])
+    if uid in registered_users:
+        s['payer'] = uid
+    redraw_split(call, s)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == 'split_save')
+def split_save(call):
+    chat_id = call.message.chat.id
+    s = split_screen_state(call)
+    if not s:
+        return
+    s['split_with'] &= set(registered_users)
+    if not s['split_with']:
+        bot.answer_callback_query(call.id, t('split_nobody', chat_id), show_alert=True)
+        return
+    if s['split_with'] == {s['payer']} and not is_owner(s['payer']):
+        bot.answer_callback_query(call.id, t('split_no_debt', chat_id), show_alert=True)
+        return
+    result = sheets.commit_shared_expense(chat_id, s)
     if result is None:
         expire_callback(call)
         return
-    share, names, total_amount = result
     bot.answer_callback_query(call.id)
-    names_str = ', '.join(names)
-    msg = t('split_result', chat_id).format(total=total_amount, names=names_str, share=share)
-    edit_or_send(call, f'{msg}\n{t("add_another_prompt", chat_id)}',
-                 create_question_keyboard(chat_id))
+    total = fmt_amount(result['row']['amount'])
+    payer = registered_users[result['payer']]['name']
+    shares = ', '.join(f"{registered_users[uid]['name']} {fmt_amount(share)}"
+                       for uid, share in result['shares'].items())
+    debts = read_debts(result['changes'])
+    lines = [t('split_result', chat_id).format(total=total, payer=payer, shares=shares),
+             *debt_lines(chat_id, debts), t('add_another_prompt', chat_id)]
+    edit_or_send(call, '\n'.join(lines), create_question_keyboard(chat_id))
+    notify_debts(chat_id, s, debts, 'notify_expense', cat=result['row']['category'],
+                 total=total, payer=payer)
 
 
-@bot.callback_query_handler(func=lambda call: call.data == 'split_cancel')
-def split_cancel(call):
+# ── Debts ─────────────────────────────────────────────────────────────────────
+_dialog_lock = threading.Lock()
+
+
+def guest_ids():
+    return [uid for uid, u in registered_users.items() if u['role'] != 'owner']
+
+
+def read_debts(uids):
+    """{uid: debt, or None if the page could not be read}"""
+    debts = {}
+    for uid in uids:
+        try:
+            debts[uid] = sheets.read_debt(uid)
+        except Exception:
+            log.exception('could not read the debt page of %s', uid)
+            debts[uid] = None
+    return debts
+
+
+def fmt_debt(amount, rate):
+    text = f'{fmt_amount(abs(amount))} RM'
+    if rate:
+        text += f' (~{abs(amount) * rate:,.0f} RUB)'.replace(',', ' ')
+    return text
+
+
+def debt_line(viewer, uid, debt):
+    name = registered_users[uid]['name']
+    if debt is None or debt['stale']:
+        return t('debt_later', viewer).format(name=name)
+    balance = debt['balance']
+    if viewer == uid:
+        key = ('debt_guest_owes' if balance > 0 else
+               'debt_guest_credit' if balance < 0 else 'debt_zero')
+    else:
+        key = ('debt_owes_you' if balance > 0 else
+               'debt_you_owe' if balance < 0 else 'debt_name_zero')
+    return t(key, viewer).format(name=name, sum=fmt_debt(balance, debt['rate']))
+
+
+def debt_lines(viewer, debts):
+    """Owners see every debt, a guest only their own."""
+    return [debt_line(viewer, uid, debt) for uid, debt in debts.items()
+            if is_owner(viewer) or viewer == uid]
+
+
+def notify(actor_id, uids, key, debts, **fields):
+    for uid in uids:
+        text = t(key, uid).format(actor=registered_users[actor_id]['name'], **fields)
+        try:
+            bot.send_message(uid, '\n'.join([text, *debt_lines(uid, debts)]))
+        except Exception:
+            log.warning('could not notify %s', uid)
+
+
+def notify_debts(actor_id, s, debts, key, **fields):
+    """Tell the other owners and the affected guests that a debt has changed."""
+    s['last_notified'] = None
+    if not debts:
+        return
+    uids = [uid for uid in registered_users
+            if uid != actor_id and (is_owner(uid) or uid in debts)]
+    s['last_notified'] = {'uids': uids, 'guests': list(debts)}
+    notify(actor_id, uids, key, debts, **fields)
+
+
+def handle_debts(message):
+    chat_id = message.chat.id
+    if not sheets.get_user(chat_id):
+        bot.send_message(chat_id, t('please_register', chat_id))
+        return
+    if not is_owner(chat_id):
+        debt = read_debts([chat_id])[chat_id]
+        if debt is None:
+            bot.send_message(chat_id, t('read_error', chat_id))
+            return
+        lines = [debt_line(chat_id, chat_id, debt)]
+        if debt['rows']:
+            lines += ['', t('last_entries', chat_id)]
+        for row in debt['rows'][-5:]:
+            comment = f' — {row[3]}' if len(row) > 3 and row[3] else ''
+            sign = '+' if row[2] > 0 else ''
+            lines.append(f'{row[0]} | {row[1]} | {sign}{fmt_amount(row[2])} RM{comment}')
+        bot.send_message(chat_id, '\n'.join(lines))
+        return
+    debts = {uid: debt for uid, debt in read_debts(guest_ids()).items()
+             if debt is None or debt['stale'] or debt['balance']}
+    rows = [[(t('settle_label', chat_id).format(name=registered_users[uid]['name']),
+              f'settlepick_{uid}')]
+            for uid, debt in debts.items() if debt and debt['balance']]
+    bot.send_message(chat_id, '\n'.join(debt_lines(chat_id, debts)) or t('debt_zero', chat_id),
+                     reply_markup=inline_keyboard(*rows) if rows else None)
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('settlepick_'))
+def settle_pick(call):
     chat_id = call.message.chat.id
-    s = sheets.ensure_state(chat_id)
-    if not s['pending_row']:
+    uid = int(call.data.split('_', 1)[1])
+    if not is_owner(chat_id) or uid not in guest_ids():
         expire_callback(call)
         return
-    s['phase'] = state.PHASE_AWAITING_SPLIT
-    s['split_with'] = set()
+    debt = read_debts([uid])[uid]
+    if debt is None:
+        bot.answer_callback_query(call.id, t('read_error', chat_id), show_alert=True)
+        return
+    if not debt['balance']:
+        expire_callback(call)
+        return
     bot.answer_callback_query(call.id)
-    row = s['pending_row']
-    kb = telebot.types.InlineKeyboardMarkup()
-    kb.add(
-        telebot.types.InlineKeyboardButton(text=t('split_yes_label', chat_id), callback_data='split_yes'),
-        telebot.types.InlineKeyboardButton(text=t('split_no_label', chat_id), callback_data='split_no'),
-    )
-    edit_or_send(call, t('split_question', chat_id).format(amount=row.get('amount')), kb)
+    sheets.reset_flow(chat_id)
+    s = sheets.ensure_state(chat_id)
+    key = 'settle_received' if debt['balance'] > 0 else 'settle_paid_out'
+    text = t(key, chat_id).format(name=registered_users[uid]['name'],
+                                  sum=fmt_debt(debt['balance'], debt['rate']))
+    sent = edit_or_send(call, text, inline_keyboard(
+        [(t('settle_all_label', chat_id), 'settle_all'),
+         (t('settle_other_label', chat_id), 'settle_other')],
+        [(t('cancel_label', chat_id), 'flow_cancel')]))
+    s['settle'] = {'uid': uid, 'balance': debt['balance'], 'rate': debt['rate'],
+                   'msg_id': sent.message_id}
+
+
+def take_dialog(chat_id, key, call=None):
+    """Atomically consume a pending settle/cleanup dialog, so a double tap runs it once."""
+    s = sheets.ensure_state(chat_id)
+    with _dialog_lock:
+        dialog = s[key]
+        if (not dialog or not is_owner(chat_id) or dialog['uid'] not in registered_users
+                or (call and dialog['msg_id'] != call.message.message_id)):
+            return None
+        s[key] = None
+    return dialog
+
+
+def save_settlement(chat_id, dialog, amount):
+    s = sheets.ensure_state(chat_id)
+    s['phase'] = state.PHASE_IDLE
+    uid, rate = dialog['uid'], dialog['rate']
+    delta = -amount if dialog['balance'] > 0 else amount
+    comment = f'~{amount * rate:.0f} RUB, rate {rate:.2f}' if rate else ''
+    sheets.commit_settlement(s, uid, delta, datetime.now().strftime('%d/%m/%Y'),
+                             t('settle_row', chat_id), comment)
+    debts = read_debts([uid])
+    lines = [t('settle_done', chat_id).format(amount=fmt_amount(amount)),
+             *debt_lines(chat_id, debts)]
+    bot.send_message(chat_id, '\n'.join(lines),
+                     reply_markup=inline_keyboard([(t('undo_label', chat_id), 'undo_last')]))
+    notify_debts(chat_id, s, debts, 'notify_settle', name=registered_users[uid]['name'],
+                 amount=fmt_amount(amount))
+
+
+@bot.callback_query_handler(func=lambda call: call.data == 'settle_all')
+def settle_all(call):
+    chat_id = call.message.chat.id
+    dialog = take_dialog(chat_id, 'settle', call)
+    if not dialog:
+        expire_callback(call)
+        return
+    bot.answer_callback_query(call.id)
+    strip_keyboard(call)
+    save_settlement(chat_id, dialog, abs(dialog['balance']))
+
+
+def ask_dialog_amount(call, key, phase, prompt):
+    chat_id = call.message.chat.id
+    s = sheets.ensure_state(chat_id)
+    dialog = s[key]
+    if not dialog or dialog['msg_id'] != call.message.message_id:
+        expire_callback(call)
+        return
+    bot.answer_callback_query(call.id)
+    s['phase'] = phase
+    sent = edit_or_send(call, t(prompt, chat_id), create_cancel_keyboard(chat_id))
+    s['cancel_msg_id'] = sent.message_id
+
+
+@bot.callback_query_handler(func=lambda call: call.data == 'settle_other')
+def settle_other(call):
+    ask_dialog_amount(call, 'settle', state.PHASE_SETTLE_AMOUNT, 'settle_enter')
+
+
+def handle_settle_amount(message, s):
+    chat_id = message.chat.id
+    amount = parse_amount(message.text)
+    if amount is None or amount <= 0:
+        bot.send_message(chat_id, t('invalid_amount', chat_id))
+        return
+    clear_cancel_button(chat_id, s)
+    dialog = take_dialog(chat_id, 'settle')
+    if dialog:
+        save_settlement(chat_id, dialog, amount)
+
+
+# ── Guest page cleanup ────────────────────────────────────────────────────────
+@bot.message_handler(commands=['cleanguest'])
+def cleanguest(message):
+    chat_id = message.chat.id
+    if not is_owner(chat_id):
+        bot.send_message(chat_id, t('not_authorized', chat_id))
+        return
+    guests = guest_ids()
+    if not guests:
+        bot.send_message(chat_id, t('clean_no_guests', chat_id))
+        return
+    rows = [[(registered_users[uid]['name'], f'cleanpick_{uid}')] for uid in guests]
+    rows.append([(t('cancel_label', chat_id), 'flow_cancel')])
+    bot.send_message(chat_id, t('clean_pick', chat_id), reply_markup=inline_keyboard(*rows))
+
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith('cleanpick_'))
+def clean_pick(call):
+    chat_id = call.message.chat.id
+    uid = int(call.data.split('_', 1)[1])
+    if not is_owner(chat_id) or uid not in guest_ids():
+        expire_callback(call)
+        return
+    bot.answer_callback_query(call.id)
+    sheets.reset_flow(chat_id)
+    s = sheets.ensure_state(chat_id)
+    debt = debt_line(chat_id, uid, read_debts([uid])[uid])
+    sent = edit_or_send(call, t('clean_confirm', chat_id).format(debt=debt), inline_keyboard(
+        [(t('clean_zero_label', chat_id), 'clean_zero'),
+         (t('clean_rest_label', chat_id), 'clean_rest')],
+        [(t('cancel_label', chat_id), 'flow_cancel')]))
+    s['cleanup'] = {'uid': uid, 'msg_id': sent.message_id}
+
+
+def run_cleanup(chat_id, dialog, balance):
+    sheets.ensure_state(chat_id)['phase'] = state.PHASE_IDLE
+    uid = dialog['uid']
+    try:
+        sheets.clean_guest_page(uid, balance, datetime.now().strftime('%d/%m/%Y'),
+                                t('clean_row', chat_id))
+    except Exception:
+        log.exception('could not clean the page of %s', uid)
+        bot.send_message(chat_id, t('clean_failed', chat_id))
+        return
+    show_main_menu(chat_id, '\n'.join([t('clean_done', chat_id),
+                                       *debt_lines(chat_id, read_debts([uid]))]))
+
+
+@bot.callback_query_handler(func=lambda call: call.data == 'clean_zero')
+def clean_zero(call):
+    chat_id = call.message.chat.id
+    dialog = take_dialog(chat_id, 'cleanup', call)
+    if not dialog:
+        expire_callback(call)
+        return
+    bot.answer_callback_query(call.id)
+    strip_keyboard(call)
+    run_cleanup(chat_id, dialog, 0)
+
+
+@bot.callback_query_handler(func=lambda call: call.data == 'clean_rest')
+def clean_rest(call):
+    ask_dialog_amount(call, 'cleanup', state.PHASE_CLEAN_BALANCE, 'clean_enter')
+
+
+def handle_clean_balance(message, s):
+    chat_id = message.chat.id
+    balance = parse_amount(message.text)
+    if balance is None:
+        bot.send_message(chat_id, t('invalid_amount', chat_id))
+        return
+    clear_cancel_button(chat_id, s)
+    dialog = take_dialog(chat_id, 'cleanup')
+    if dialog:
+        run_cleanup(chat_id, dialog, balance)
 
 
 # ── Add-another / finish callbacks ────────────────────────────────────────────
@@ -421,7 +687,18 @@ def undo_last(call):
         return
     bot.answer_callback_query(call.id)
     strip_keyboard(call)
-    show_main_menu(chat_id, t('undo_done' if removed else 'undo_failed', chat_id))
+    notified, s['last_notified'] = s['last_notified'], None
+    debts = read_debts(notified['guests']) if notified else {}
+    show_main_menu(chat_id, '\n'.join([t('undo_done' if removed else 'undo_failed', chat_id),
+                                       *debt_lines(chat_id, debts)]))
+    if removed and notified:
+        notify(chat_id, notified['uids'], 'notify_undo', debts)
+
+
+# Must stay the last callback handler: catches buttons left over from older bot versions
+@bot.callback_query_handler(func=lambda call: True)
+def unknown_callback(call):
+    expire_callback(call)
 
 
 # ── Catch-all message handler ─────────────────────────────────────────────────
@@ -442,7 +719,11 @@ def dispatch_message(message):
         handle_add_expense_button(message)
         return
     if text in MY_EXPENSES_LABELS:
-        handle_my_expenses(message)
+        # Guests may still have the old keyboard with this button
+        (handle_my_expenses if is_owner(chat_id) else handle_debts)(message)
+        return
+    if text in DEBTS_LABELS:
+        handle_debts(message)
         return
 
     phase = s['phase']
@@ -450,6 +731,10 @@ def dispatch_message(message):
         handle_name_input(message, s)
     elif phase == state.PHASE_CAT_SELECTED:
         handle_amount_input(message, s)
+    elif phase == state.PHASE_SETTLE_AMOUNT:
+        handle_settle_amount(message, s)
+    elif phase == state.PHASE_CLEAN_BALANCE:
+        handle_clean_balance(message, s)
     elif sheets.get_user(chat_id):
         show_main_menu(chat_id, t('use_menu_hint', chat_id))
     else:
@@ -469,17 +754,21 @@ def handle_name_input(message, s):
     show_main_menu(chat_id, t('welcome_registered', chat_id).format(name=safe_name))
 
 
+def parse_amount(text):
+    """Amount rounded to cents, or None if the text is not a finite number."""
+    try:
+        amount = float((text or '').strip().replace(',', '.'))
+    except ValueError:
+        return None
+    return round(amount, 2) if math.isfinite(amount) else None
+
+
 def handle_amount_input(message, s):
     chat_id = message.chat.id
-    parts = message.text.strip().split(None, 1)
-    amount_str = parts[0].replace(',', '.')
+    parts = (message.text or '').split(None, 1)
+    amount = parse_amount(parts[0]) if parts else None
     comment = parts[1].strip() if len(parts) > 1 else ''
-    try:
-        amount = float(amount_str)
-    except ValueError:
-        bot.send_message(chat_id, t('invalid_amount', chat_id))
-        return
-    if not math.isfinite(amount) or amount <= 0:
+    if amount is None or amount <= 0:
         bot.send_message(chat_id, t('invalid_amount', chat_id))
         return
 
@@ -493,21 +782,21 @@ def handle_amount_input(message, s):
         'amount': amount,
         'comment': comment,
     }
-    if state.settings['no_guests']:
-        # Owners marked that nobody else is spending — save without asking
+    if is_owner(chat_id) and (state.settings['no_guests'] or len(registered_users) == 1):
+        # Nobody to share with, save without asking
         sheets.commit_expense(chat_id, s)
+        s['last_notified'] = None
         bot.send_message(chat_id,
                          f'{t("data_saved", chat_id)}\n{t("add_another_prompt", chat_id)}',
                          reply_markup=create_question_keyboard(chat_id))
         return
 
-    s['phase'] = state.PHASE_AWAITING_SPLIT
-    kb = telebot.types.InlineKeyboardMarkup()
-    kb.add(
-        telebot.types.InlineKeyboardButton(text=t('split_yes_label', chat_id), callback_data='split_yes'),
-        telebot.types.InlineKeyboardButton(text=t('split_no_label', chat_id), callback_data='split_no'),
-    )
-    bot.send_message(chat_id, t('split_question', chat_id).format(amount=amount), reply_markup=kb)
+    s['phase'] = state.PHASE_SELECTING_SPLIT
+    s['payer'] = chat_id
+    s['split_with'] = (s['last_split'] & set(registered_users)) or {chat_id}
+    sent = bot.send_message(chat_id, split_header(chat_id, s),
+                            reply_markup=create_split_keyboard(chat_id, s))
+    s['split_msg_id'] = sent.message_id
 
 
 def handle_add_expense_button(message):
@@ -612,6 +901,8 @@ COMMAND_DESCRIPTIONS = {
     'cancel':      {'en': 'Cancel the current entry', 'ru': 'Отменить текущий ввод'},
     'invite':      {'en': 'Create an invite QR (owners)',
                     'ru': 'Создать QR-приглашение (владельцы)'},
+    'cleanguest':  {'en': 'Clean a guest page (owners)',
+                    'ru': 'Очистить страницу гостя (владельцы)'},
     'reloadusers': {'en': 'Reload users and categories (owners)',
                     'ru': 'Перезагрузить пользователей и категории (владельцы)'},
 }
@@ -626,7 +917,7 @@ def register_bot_commands():
         bot.set_my_commands(cmds(['start', 'cancel'], 'ru'), language_code='ru')
     except Exception:
         log.warning('could not register the public command menu')
-    owner_names = ['start', 'cancel', 'invite', 'reloadusers']
+    owner_names = ['start', 'cancel', 'invite', 'cleanguest', 'reloadusers']
     for uid in state.OWNER_IDS:
         try:
             bot.set_my_commands(cmds(owner_names, 'en'),
@@ -662,6 +953,7 @@ def home():
 if __name__ == '__main__':
     sheets.load_registered_users()
     sheets.load_settings()
+    sheets.ensure_payer_column()
     sheets.start_retry_worker()
     register_bot_commands()
 

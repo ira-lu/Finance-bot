@@ -20,18 +20,62 @@ STRINGS = {
     'invalid_amount':      {'en': 'Please enter a valid number for the amount.',
                             'ru': 'Введите корректное число для суммы.'},
     # Split flow
-    'split_question':      {'en': 'Amount: {amount} RM. Split with others?',
-                            'ru': 'Сумма: {amount} RM. Разделить с другими?'},
-    'split_yes_label':     {'en': 'Yes, split',       'ru': 'Да, разделить'},
-    'split_no_label':      {'en': 'No, just me',       'ru': 'Нет, только я'},
-    'split_select':        {'en': 'Select who to split with:',
-                            'ru': 'Выберите, с кем разделить:'},
-    'split_confirm_label': {'en': 'Confirm split',     'ru': 'Подтвердить'},
-    'split_cancel_label':  {'en': 'Cancel',            'ru': 'Отмена'},
-    'no_other_users':      {'en': 'No other registered users to split with.',
-                            'ru': 'Нет других зарегистрированных пользователей.'},
-    'split_result':        {'en': 'Split {total} RM among {names}. Each share: {share} RM.',
-                            'ru': 'Разделено {total} RM между {names}. Доля каждого: {share} RM.'},
+    'split_header':        {'en': '{cat} · {amount} RM\nWho paid, and who is it for?',
+                            'ru': '{cat} · {amount} RM\nКто платил и на кого делим?'},
+    'payer_label':         {'en': '💳 Paid by: {name}', 'ru': '💳 Кто платил: {name}'},
+    'payer_select':        {'en': 'Who paid?', 'ru': 'Кто платил?'},
+    'save_label':          {'en': 'Save', 'ru': 'Сохранить'},
+    'cancel_label':        {'en': 'Cancel', 'ru': 'Отмена'},
+    'split_nobody':        {'en': 'Pick at least one person.',
+                            'ru': 'Выберите хотя бы одного человека.'},
+    'split_no_debt':       {'en': 'No debt here — nothing to save.',
+                            'ru': 'Долга нет, записывать нечего.'},
+    'split_result':        {'en': 'Saved: {total} RM, paid by {payer}\nShares: {shares} RM',
+                            'ru': 'Сохранено: {total} RM, платил(а) {payer}\nДоли: {shares} RM'},
+    # Debts
+    'debt_you_owe':        {'en': '{name}: you owe {sum}', 'ru': '{name}: вы должны {sum}'},
+    'debt_owes_you':       {'en': '{name}: owes you {sum}', 'ru': '{name}: вам должны {sum}'},
+    'debt_name_zero':      {'en': '{name}: settled up', 'ru': '{name}: в расчёте'},
+    'debt_guest_credit':   {'en': 'You are owed: {sum}', 'ru': 'Вам должны: {sum}'},
+    'debt_guest_owes':     {'en': 'You owe: {sum}', 'ru': 'Вы должны: {sum}'},
+    'debt_zero':           {'en': 'No debts.', 'ru': 'Долгов нет.'},
+    'debt_later':          {'en': '{name}: the balance will update later',
+                            'ru': '{name}: баланс обновится позже'},
+    'settle_label':        {'en': 'Settle up: {name}', 'ru': 'Рассчитались: {name}'},
+    'settle_paid_out':     {'en': '{name}: did you pay back {sum}?',
+                            'ru': '{name}: вы отдали {sum}?'},
+    'settle_received':     {'en': '{name}: did you receive {sum}?',
+                            'ru': '{name}: вам вернули {sum}?'},
+    'settle_all_label':    {'en': 'Yes, all of it', 'ru': 'Да, всё'},
+    'settle_other_label':  {'en': 'Another amount', 'ru': 'Другая сумма'},
+    'settle_enter':        {'en': 'Enter the amount in RM:', 'ru': 'Введите сумму в RM:'},
+    'settle_row':          {'en': 'Settlement', 'ru': 'Расчёт'},
+    'settle_done':         {'en': 'Settlement saved: {amount} RM',
+                            'ru': 'Расчёт записан: {amount} RM'},
+    # Notifications
+    'notify_expense':      {'en': '{actor} added: {cat}, {total} RM, paid by {payer}',
+                            'ru': 'Новая запись ({actor}): {cat}, {total} RM, платил(а) {payer}'},
+    'notify_settle':       {'en': '{actor} recorded a settlement with {name}: {amount} RM',
+                            'ru': 'Расчёт записан ({actor} — {name}): {amount} RM'},
+    'notify_undo':         {'en': '{actor}: the last entry was removed',
+                            'ru': '{actor}: последняя запись отменена'},
+    # Guest page cleanup
+    'clean_pick':          {'en': 'Whose page should be cleaned?', 'ru': 'Чью страницу очистить?'},
+    'clean_no_guests':     {'en': 'There are no guests.', 'ru': 'Гостей нет.'},
+    'clean_confirm':       {'en': '{debt}\n\nAll rows on this page will be deleted, Sheet1 stays '
+                                  'as is. The bot cannot undo this. Start from what balance?',
+                            'ru': '{debt}\n\nВсе строки на этой странице удалятся, Sheet1 не '
+                                  'изменится. Отменить из бота нельзя. С какого остатка начать?'},
+    'clean_zero_label':    {'en': 'From zero', 'ru': 'С нуля'},
+    'clean_rest_label':    {'en': 'Enter a balance', 'ru': 'Ввести остаток'},
+    'clean_enter':         {'en': 'Enter the balance in RM.\n-200 — you owe the guest 200\n'
+                                  '200 — the guest owes you 200',
+                            'ru': 'Введите остаток в RM.\n-200 — вы должны гостю 200\n'
+                                  '200 — гость должен вам 200'},
+    'clean_row':           {'en': 'Opening balance', 'ru': 'Остаток'},
+    'clean_done':          {'en': 'Page cleaned.', 'ru': 'Страница очищена.'},
+    'clean_failed':        {'en': 'Could not clean the page — please try again later.',
+                            'ru': 'Не удалось очистить страницу — попробуйте позже.'},
     # Saving
     'data_saved':          {'en': 'Saved!', 'ru': 'Сохранено!'},
     'add_another_prompt':  {'en': 'Add another expense?', 'ru': 'Добавить ещё расход?'},
@@ -62,14 +106,15 @@ STRINGS = {
     # Main menu buttons
     'btn_add_expense':     {'en': 'Add expenses',    'ru': 'Добавить расход'},
     'btn_my_expenses':     {'en': 'My expenses',     'ru': 'Мои расходы'},
+    'btn_debts':           {'en': 'Debts',           'ru': 'Расчёты'},
     # btn_lang_toggle shows the OPPOSITE language (what you will switch TO)
     'btn_lang_toggle':     {'en': '🇷🇺 RU',           'ru': '🇬🇧 EN'},
     # Owners only — checked means "no guests around, don't ask about splitting"
     'btn_no_guests':       {'en': 'No guests',        'ru': 'Без гостей'},
-    'guests_off':          {'en': 'No guests — expenses are saved without asking about splitting.',
-                            'ru': 'Гостей нет — расходы сохраняются без вопроса о разделении.'},
-    'guests_on':           {'en': 'Guests are around — you will be asked about splitting again.',
-                            'ru': 'Гости есть — бот снова будет спрашивать о разделении.'},
+    'guests_off':          {'en': 'No guests — expenses are saved without asking who paid.',
+                            'ru': 'Гостей нет — расходы сохраняются без вопроса, кто платил.'},
+    'guests_on':           {'en': 'Guests are around — you will be asked who paid and how to split.',
+                            'ru': 'Гости есть — бот будет спрашивать, кто платил и на кого делить.'},
     # My expenses summary
     'my_expenses_header':  {'en': 'Your expenses:\nTotal: {total_rm} RM (~{total_rub} RUB)',
                             'ru': 'Ваши расходы:\nИтого: {total_rm} RM (~{total_rub} RUB)'},
@@ -88,6 +133,7 @@ CHECKED, UNCHECKED = '☑', '☐'
 # Pre-computed label sets for fast matching in dispatch_message
 ADD_EXPENSE_LABELS = {STRINGS['btn_add_expense']['en'], STRINGS['btn_add_expense']['ru']}
 MY_EXPENSES_LABELS = {STRINGS['btn_my_expenses']['en'], STRINGS['btn_my_expenses']['ru']}
+DEBTS_LABELS = {STRINGS['btn_debts']['en'], STRINGS['btn_debts']['ru']}
 LANG_TOGGLE_LABELS = {STRINGS['btn_lang_toggle']['en'], STRINGS['btn_lang_toggle']['ru']}
 # Both boxes in both languages — the label carries the state, so it changes as
 # it is toggled and every variant has to be recognised on the way back.
